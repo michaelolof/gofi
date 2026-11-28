@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -792,9 +793,30 @@ func TestGF21_NumberSpecsAreNotQuoted(t *testing.T) {
 	for _, c := range []struct {
 		specType string
 		val      any
-	}{{"integer", "abc"}, {"number", "NaN"}, {"boolean", "yes"}} {
+	}{{"integer", "abc"}, {"number", "NaN"}, {"boolean", "yes"},
+		// Whitespace before an object or array makes valid JSON, not a number.
+		{"number", ` {"admin":true}`}, {"integer", "\n[1]"}, {"number", "1 "}} {
 		code, _ := send(t, c.specType, c.val)
 		frEqual(t, 500, code)
+	}
+
+	type Num struct {
+		Ok struct {
+			Body struct {
+				A json.Number `json:"a"`
+			}
+		}
+	}
+	nr := NewRouter()
+	nr.Get("/n", DefineHandler(RouteOptions{Info: frInfo, Schema: &Num{}, Handler: func(c Context) error {
+		var s Num
+		s.Ok.Body.A = json.Number(c.Query("v"))
+		return c.Send(200, s.Ok)
+	}}))
+	for v, want := range map[string]int{"12.5": 200, "%20%7B%22admin%22%3Atrue%7D": 500, "%0A%5B1%5D": 500} {
+		resp, err := nr.Test(TestOptions{Method: "GET", Path: "/n?v=" + v})
+		require.NoError(t, err)
+		frEqual(t, fmt.Sprint(v, " ", want), fmt.Sprint(v, " ", resp.Code()))
 	}
 
 	type Top struct {
@@ -833,4 +855,73 @@ func TestGF22_NilPointerBodyIsNull(t *testing.T) {
 	resp, err := r.Test(TestOptions{Method: "GET", Path: "/x"})
 	require.NoError(t, err)
 	frEqual(t, 500, resp.Code())
+}
+
+// A nil or zero cookie wrote an empty "Set-Cookie:" line. It now writes
+// nothing, and a cookie with no valid name is an error.
+func TestNilCookieObjectsWriteNothing(t *testing.T) {
+	type S struct {
+		Ok struct {
+			Cookie struct {
+				P *http.Cookie `json:"p"`
+				V http.Cookie  `json:"v"`
+			}
+		}
+	}
+	type R struct {
+		Ok struct {
+			Cookie struct {
+				P *http.Cookie `json:"p" validate:"required"`
+			}
+		}
+	}
+	type B struct {
+		Ok struct {
+			Cookie struct {
+				S string `json:"bad name"`
+			}
+		}
+	}
+	r := NewRouter()
+	send := func(path string, schema any, ok func() any) {
+		r.Get(path, DefineHandler(RouteOptions{Info: frInfo, Schema: schema, Handler: func(c Context) error {
+			return c.Send(200, ok())
+		}}))
+	}
+	send("/unset", &S{}, func() any { return S{}.Ok })
+	send("/set", &S{}, func() any {
+		var s S
+		s.Ok.Cookie.P = &http.Cookie{Name: "p", Value: "1"}
+		s.Ok.Cookie.V = http.Cookie{Name: "v", MaxAge: -1}
+		return s.Ok
+	})
+	send("/no-name", &S{}, func() any {
+		var s S
+		s.Ok.Cookie.P = &http.Cookie{Value: "1"}
+		return s.Ok
+	})
+	send("/required", &R{}, func() any { return R{}.Ok })
+	send("/bad-name", &B{}, func() any {
+		var s B
+		s.Ok.Cookie.S = "1"
+		return s.Ok
+	})
+
+	for path, want := range map[string]struct {
+		code    int
+		cookies string
+	}{
+		"/unset":    {200, "[]"},
+		"/set":      {200, `["p=1" "v=; Max-Age=0"]`},
+		"/no-name":  {500, "[]"},
+		"/required": {500, "[]"},
+		"/bad-name": {500, "[]"},
+	} {
+		resp, err := r.Test(TestOptions{Method: "GET", Path: path})
+		require.NoError(t, err)
+		cookies := slices.Sorted(slices.Values(resp.HeaderMap.Values("Set-Cookie")))
+		if got := fmt.Sprintf("%q", cookies); resp.Code() != want.code || got != want.cookies {
+			t.Errorf("GET %s: got %d %s, want %d %s", path, resp.Code(), got, want.code, want.cookies)
+		}
+	}
 }

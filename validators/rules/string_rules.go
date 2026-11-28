@@ -37,8 +37,11 @@ func IsNotEmpty(c ValidatorContext) func(val any) error {
 			return err
 		} else if err, ok := isValRequired[uint64](val, 0); ok {
 			return err
-		} else if v, ok := val.([]any); ok && len(v) == 0 {
-			return errors.New("value is empty")
+		} else if v := reflect.ValueOf(val); v.Kind() == reflect.Slice || v.Kind() == reflect.Array || v.Kind() == reflect.Map {
+			if v.Len() == 0 {
+				return errors.New("value is empty")
+			}
+			return nil
 		} else {
 			return nil
 		}

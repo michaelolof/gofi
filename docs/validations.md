@@ -90,8 +90,8 @@ which also accept your custom rules.
 | **`allow_zero`** | Modifier for `required`. Relaxes the zero-value check so that `required,allow_zero` behaves like `present`. | `validate:"required,allow_zero"` |
 | **`not_empty`** | Field must not be empty (strings, slices, maps). | `validate:"not_empty"` |
 | **`len`** | Exact length (string/array/slice) or value (number). | `validate:"len=5"` |
-| **`min`** | Minimum length (string/array/slice) or value (number). | `validate:"min=5"` |
-| **`max`** | Maximum length (string/array/slice) or value (number). | `validate:"max=10"` |
+| **`min`** | Minimum length (string/array/slice), number of entries (map) or value (number). | `validate:"min=5"` |
+| **`max`** | Maximum length (string/array/slice), number of entries (map) or value (number). | `validate:"max=10"` |
 | **`eq`** | Equals (==). | `validate:"eq=10"` |
 | **`ne`** | Not Equals (!=). | `validate:"ne=0"` |
 | **`gt`** | Greater Than (>). | `validate:"gt=10"` |

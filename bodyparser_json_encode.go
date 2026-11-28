@@ -579,8 +579,15 @@ func isJSONScalar(s, typ string) bool {
 	if typ == "boolean" {
 		return s == "true" || s == "false"
 	}
-	if s == "" || s[0] == '"' || s == "true" || s == "false" || s == "null" || !json.Valid([]byte(s)) {
+	// A JSON number starts with '-' or a digit and ends with a digit, so this
+	// also refuses whitespace around an object or array that json.Valid
+	// accepts.
+	if s == "" || (s[0] != '-' && !isASCIIDigit(s[0])) || !isASCIIDigit(s[len(s)-1]) {
 		return false
 	}
-	return s[0] != '{' && s[0] != '['
+	return json.Valid([]byte(s))
+}
+
+func isASCIIDigit(b byte) bool {
+	return b >= '0' && b <= '9'
 }

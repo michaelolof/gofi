@@ -271,6 +271,18 @@ func (c *context) setSchemaHeader(key, val string) error {
 	return nil
 }
 
+// addSchemaCookie writes a schema-defined cookie. http.Cookie writes nothing
+// for a cookie without a valid name, so that is an error rather than an empty
+// Set-Cookie line.
+func (c *context) addSchemaCookie(key string, cookie *http.Cookie) error {
+	v := cookie.String()
+	if v == "" {
+		return newErrReport(ResponseErr, schemaCookies, key, "cookie", errors.New("cookie has no valid name"))
+	}
+	c.fctx.Response.Header.Add("Set-Cookie", v)
+	return nil
+}
+
 type cookieSetter interface {
 	ValidateAndEncodeCookies(c Context) error
 }
@@ -354,8 +366,9 @@ func (c *context) validateAndEncodeCookie(rules ruleDefMap, cookies reflect.Valu
 			if err != nil {
 				return err
 			}
-			cookie := &http.Cookie{Name: key, Value: fmt.Sprintf("%v", cv)}
-			c.fctx.Response.Header.Add("Set-Cookie", cookie.String())
+			if err := c.addSchemaCookie(key, &http.Cookie{Name: key, Value: fmt.Sprintf("%v", cv)}); err != nil {
+				return err
+			}
 
 		case val.format == utils.CookieObjectFormat:
 			switch cf.Kind() {
@@ -379,7 +392,13 @@ func (c *context) validateAndEncodeCookie(rules ruleDefMap, cookies reflect.Valu
 					return err
 				}
 
-				c.fctx.Response.Header.Add("Set-Cookie", cook.String())
+				// A nil cookie writes nothing.
+				if cook == nil {
+					continue
+				}
+				if err := c.addSchemaCookie(key, cook); err != nil {
+					return err
+				}
 			case reflect.Struct:
 				cook, ok := cv.(http.Cookie)
 				if !ok {
@@ -395,7 +414,13 @@ func (c *context) validateAndEncodeCookie(rules ruleDefMap, cookies reflect.Valu
 					return err
 				}
 
-				c.fctx.Response.Header.Add("Set-Cookie", cook.String())
+				// A zero cookie writes nothing.
+				if cf.IsZero() {
+					continue
+				}
+				if err := c.addSchemaCookie(key, &cook); err != nil {
+					return err
+				}
 			}
 		}
 	}

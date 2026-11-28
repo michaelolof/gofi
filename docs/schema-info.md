@@ -102,7 +102,7 @@ Ok struct {
 
 - **`Body`**: The payload to send (struct, string, etc.).
 - **`Header`**: Headers to set on the response.
-- **`Cookie`**: Cookies to set. Can be primitive values or `http.Cookie` structs. Anything else, or a `spec` tag, panics when the route is registered.
+- **`Cookie`**: Cookies to set. Can be primitive values or `http.Cookie` structs. Anything else, or a `spec` tag, panics when the route is registered. A nil `*http.Cookie` or a zero `http.Cookie` sets no cookie. A cookie without a valid name, such as an `http.Cookie` whose `Name` is empty, is a 500.
 
 ### Supported Response Fields
 

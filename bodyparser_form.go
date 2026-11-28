@@ -8,6 +8,7 @@ import (
 	"mime"
 	"net/url"
 	"reflect"
+	"strconv"
 	"strings"
 	"time"
 
@@ -61,11 +62,7 @@ func (f *FormBodyParser) ValidateAndDecodeRequest(r io.ReadCloser, opts RequestO
 		return newErrReport(RequestErr, schemaBody, "", "typeMismatch", errors.New("form body must be a struct"))
 	}
 
-	if opts.ShouldBind && opts.Body != nil {
-		bodyStruct := f.getFieldStruct(*opts.Body, string(schemaBody))
-		if bodyStruct.Kind() == reflect.Pointer {
-			bodyStruct = bodyStruct.Elem()
-		}
+	if bodyStruct := formBodyTarget(opts); bodyStruct.IsValid() {
 		// Capture custom specs for use in parseVal closures
 		customSpecs := opts.Context.CustomSpecs()
 
@@ -73,16 +70,7 @@ func (f *FormBodyParser) ValidateAndDecodeRequest(r io.ReadCloser, opts RequestO
 			vals, ok := formValues[key]
 
 			// Check if we have nested fields or the exact key
-			hasNested := false
-			if rule.kind == reflect.Slice || rule.kind == reflect.Array || rule.kind == reflect.Struct {
-				prefix := key + "."
-				for k := range formValues {
-					if strings.HasPrefix(k, prefix) {
-						hasNested = true
-						break
-					}
-				}
-			}
+			hasNested := (rule.kind == reflect.Slice || rule.kind == reflect.Array || rule.kind == reflect.Struct) && formHasPrefix(formValues, key+".")
 
 			if !ok && !hasNested {
 				if rule.required || rule.present {
@@ -121,48 +109,10 @@ func (f *FormBodyParser) ValidateAndDecodeRequest(r io.ReadCloser, opts RequestO
 
 				if elemRule.kind == reflect.Struct && elemRule.format != utils.TimeObjectFormat {
 					// Struct array (Deep binding)
-					i := 0
-					var nslice reflect.Value
-					sliceType := fieldVal.Type()
-					if sliceType.Kind() == reflect.Pointer {
-						sliceType = sliceType.Elem()
-					}
-					nslice = reflect.MakeSlice(sliceType, 0, 10)
-
-					for {
-						prefix := fmt.Sprintf("%s.%d.", key, i)
-						prefixFound := false
-						for k := range formValues {
-							if strings.HasPrefix(k, prefix) {
-								prefixFound = true
-								break
-							}
-						}
-						if !prefixFound {
-							break
-						}
-
-						istrct := reflect.New(sliceType.Elem()).Elem()
-						subForm := make(map[string][]string)
-						for k, v := range formValues {
-							if strings.HasPrefix(k, prefix) {
-								subForm[strings.TrimPrefix(k, prefix)] = v
-							}
-						}
-
-						if err := f.bindStruct(subForm, istrct, elemRule, customSpecs, fmt.Sprintf("%s.%d", key, i)); err != nil {
-							return err
-						}
-						nslice = reflect.Append(nslice, istrct)
-						i++
-					}
-
-					if i == 0 && rule.required && !rule.present {
-						return newErrReport(RequestErr, schemaBody, key, "required", errors.New("value must not be empty"))
-					}
-
-					if err := f.bindValue(fieldVal, nslice.Interface()); err != nil {
-						return newErrReport(RequestErr, schemaBody, key, "typeMismatch", err)
+					if err := bindFormStructList(formValues, fieldVal, key, key, rule, func(fields []formField, item reflect.Value, name string) error {
+						return f.bindStruct(formSubForm(fields), item, elemRule, customSpecs, name)
+					}); err != nil {
+						return err
 					}
 					continue
 				}
@@ -192,6 +142,9 @@ func (f *FormBodyParser) ValidateAndDecodeRequest(r io.ReadCloser, opts RequestO
 					if err := f.bindValue(slice.Index(i), val); err != nil {
 						return newErrReport(RequestErr, schemaBody, fmt.Sprintf("%s.%d", key, i), "typeMismatch", err)
 					}
+				}
+				if err := runValidation(slice.Interface(), RequestErr, schemaBody, key, rule.rules); err != nil {
+					return err
 				}
 				if err := f.bindValue(fieldVal, slice.Interface()); err != nil {
 					return newErrReport(RequestErr, schemaBody, key, "typeMismatch", err)
@@ -270,16 +223,13 @@ func (f *FormBodyParser) bindStruct(form map[string][]string, dest reflect.Value
 	for key, rule := range rules.properties {
 		name := path + "." + key
 		vals, ok := form[key]
-		if !ok {
-			// Check for nested fields even if the top-level key isn't there
-			if rule.kind == reflect.Slice || rule.kind == reflect.Array || rule.kind == reflect.Struct {
-				// Continue to handle nested binding
-			} else {
-				if rule.required || rule.present {
-					return newErrReport(RequestErr, schemaBody, name, "required", errors.New("field is required"))
-				}
-				continue
+		// A missing field is checked for presence exactly as at the top level;
+		// lists and structs are missing only when no key.* field was sent.
+		if !ok && !((rule.kind == reflect.Slice || rule.kind == reflect.Array || rule.kind == reflect.Struct) && formHasPrefix(form, key+".")) {
+			if rule.required || rule.present {
+				return newErrReport(RequestErr, schemaBody, name, "required", errors.New("field is required"))
 			}
+			continue
 		}
 
 		fieldVal, err := formBindField(dest, rule, name)
@@ -329,44 +279,10 @@ func (f *FormBodyParser) bindStruct(form map[string][]string, dest reflect.Value
 			}
 			if elemRule.kind == reflect.Struct && elemRule.format != utils.TimeObjectFormat {
 				// Nested struct array
-				i := 0
-				var nslice reflect.Value
-				sliceType := fieldVal.Type()
-				if sliceType.Kind() == reflect.Pointer {
-					sliceType = sliceType.Elem()
-				}
-				nslice = reflect.MakeSlice(sliceType, 0, 10)
-
-				for {
-					prefix := fmt.Sprintf("%s.%d.", key, i)
-					found := false
-					for k := range form {
-						if strings.HasPrefix(k, prefix) {
-							found = true
-							break
-						}
-					}
-					if !found {
-						break
-					}
-
-					istrct := reflect.New(sliceType.Elem()).Elem()
-					subForm := make(map[string][]string)
-					for k, v := range form {
-						if strings.HasPrefix(k, prefix) {
-							subForm[strings.TrimPrefix(k, prefix)] = v
-						}
-					}
-
-					if err := f.bindStruct(subForm, istrct, elemRule, customSpecs, fmt.Sprintf("%s.%d", name, i)); err != nil {
-						return err
-					}
-
-					nslice = reflect.Append(nslice, istrct)
-					i++
-				}
-				if err := f.bindValue(fieldVal, nslice.Interface()); err != nil {
-					return newErrReport(RequestErr, schemaBody, name, "typeMismatch", err)
+				if err := bindFormStructList(form, fieldVal, key, name, rule, func(fields []formField, item reflect.Value, name string) error {
+					return f.bindStruct(formSubForm(fields), item, elemRule, customSpecs, name)
+				}); err != nil {
+					return err
 				}
 			} else {
 				// Primitive slice
@@ -385,6 +301,9 @@ func (f *FormBodyParser) bindStruct(form map[string][]string, dest reflect.Value
 					if err := bindScalar(slice.Index(i), v, elemRule, fmt.Sprintf("%s.%d", name, i)); err != nil {
 						return err
 					}
+				}
+				if err := runValidation(slice.Interface(), RequestErr, schemaBody, name, rule.rules); err != nil {
+					return err
 				}
 				if err := f.bindValue(fieldVal, slice.Interface()); err != nil {
 					return newErrReport(RequestErr, schemaBody, name, "typeMismatch", err)
@@ -429,14 +348,131 @@ func (f *FormBodyParser) ValidateAndEncodeResponse(s any, opts ResponseOptions) 
 	return nil, errors.New("form body parser does not support response encoding")
 }
 
-func (f *FormBodyParser) getFieldStruct(strct reflect.Value, fieldname string) reflect.Value {
-	if strct.Kind() == reflect.Pointer {
-		strct = strct.Elem()
+// formBodyTarget returns the body struct that form and multipart values bind
+// into. gofi.Validate binds nothing, so it gets a scratch value that is
+// discarded: the same code then runs every rule, as it does for
+// ValidateAndBind. An invalid value means there is nothing to bind into.
+func formBodyTarget(opts RequestOptions) reflect.Value {
+	if opts.ShouldBind && opts.Body != nil {
+		parent := *opts.Body
+		if parent.Kind() == reflect.Pointer {
+			parent = parent.Elem()
+		}
+		if parent.Kind() != reflect.Struct {
+			return reflect.Value{}
+		}
+		body := parent.FieldByName(string(schemaBody))
+		if body.Kind() == reflect.Pointer {
+			body = body.Elem()
+		}
+		return body
 	}
-	if strct.Kind() != reflect.Struct {
+	t := opts.SchemaRules.typ
+	if t == nil {
 		return reflect.Value{}
 	}
-	return strct.FieldByName(fieldname)
+	for t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+	return reflect.New(t).Elem()
+}
+
+// formHasPrefix reports whether any key in form starts with prefix.
+func formHasPrefix(form map[string][]string, prefix string) bool {
+	for k := range form {
+		if strings.HasPrefix(k, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// formField is one value of a list item, named without the item prefix.
+type formField struct {
+	name string
+	vals []string
+}
+
+// formSubForm returns an item's fields as a form. Build it right before
+// binding the item: a map that does not escape stays on the stack.
+func formSubForm(fields []formField) map[string][]string {
+	sub := make(map[string][]string)
+	for _, f := range fields {
+		sub[f.name] = f.vals
+	}
+	return sub
+}
+
+// formListItems splits the keys key.0.*, key.1.*, … of form into the fields
+// of each item, with the item prefix removed, in a single pass. An index is a
+// plain decimal number ("01" and "+1" are not indexes), and the list ends at
+// the first missing index. perItem is the expected number of fields in an item.
+func formListItems(form map[string][]string, key string, perItem int) [][]formField {
+	prefix := key + "."
+	var items [][]formField
+	for k, v := range form {
+		rest, ok := strings.CutPrefix(k, prefix)
+		if !ok {
+			continue
+		}
+		idx, field, ok := strings.Cut(rest, ".")
+		if !ok {
+			continue
+		}
+		i, err := strconv.Atoi(idx)
+		// Reaching index i without a gap takes more than i keys, so a larger
+		// index is never part of the list and can't grow the slice.
+		if err != nil || i < 0 || i >= len(form) || strconv.Itoa(i) != idx {
+			continue
+		}
+		if i >= len(items) {
+			items = append(items, make([][]formField, i+1-len(items))...)
+		}
+		if items[i] == nil {
+			items[i] = make([]formField, 0, perItem)
+		}
+		items[i] = append(items[i], formField{name: field, vals: v})
+	}
+	for i, fields := range items {
+		if fields == nil {
+			return items[:i]
+		}
+	}
+	return items
+}
+
+// bindFormStructList binds the struct list under key into field, reporting
+// errors against name, then runs the list's own rules (min, max, …) as a JSON
+// body does. bindItem binds one item's fields into its element.
+func bindFormStructList(form map[string][]string, field reflect.Value, key, name string, rule *RuleDef, bindItem func(fields []formField, item reflect.Value, name string) error) error {
+	listType := field.Type()
+	if listType.Kind() == reflect.Pointer {
+		listType = listType.Elem()
+	}
+	if listType.Kind() == reflect.Array {
+		return newErrReport(RequestErr, schemaBody, name, "typeMismatch", fmt.Errorf("a form value can't fill %s", listType))
+	}
+	perItem := 1
+	if rule.item != nil && len(rule.item.properties) > 0 {
+		perItem = len(rule.item.properties)
+	}
+	items := formListItems(form, key, perItem)
+	if len(items) == 0 && rule.required && !rule.present {
+		return newErrReport(RequestErr, schemaBody, name, "required", errors.New("value must not be empty"))
+	}
+	list := reflect.MakeSlice(listType, len(items), len(items))
+	for i, fields := range items {
+		if err := bindItem(fields, list.Index(i), fmt.Sprintf("%s.%d", name, i)); err != nil {
+			return err
+		}
+	}
+	if err := runValidation(list.Interface(), RequestErr, schemaBody, name, rule.rules); err != nil {
+		return err
+	}
+	if err := setParamField(field, list.Interface()); err != nil {
+		return newErrReport(RequestErr, schemaBody, name, "typeMismatch", err)
+	}
+	return nil
 }
 
 // formBindField returns the field a form value binds to. A field promoted through

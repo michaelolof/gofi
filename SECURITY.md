@@ -8,7 +8,7 @@ Include the gofi version or commit, the Go version, a minimal reproduction, and 
 
 ## Supported versions
 
-Security fixes target the latest release. gofi requires Go 1.26 or later and builds against fasthttp v1.77.0; keep your Go toolchain on a current patch release, because several fixes ship in the standard library.
+Security fixes target the latest release. gofi requires Go 1.26 or later and builds against fasthttp v1.80.0; keep your Go toolchain on a current patch release, because several fixes ship in the standard library.
 
 ## Scope
 

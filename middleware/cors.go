@@ -14,7 +14,9 @@ import (
 // CORSConfig defines the config for the CORS middleware.
 type CORSConfig struct {
 	// AllowOrigins is a comma-separated list of origins (scheme://host[:port])
-	// that may access the resource, or "*" for any origin.
+	// that may access the resource, or "*" for any origin. Origins are
+	// compared exactly; patterns such as "https://*.example.com" are
+	// rejected.
 	// Required.
 	AllowOrigins string
 
@@ -50,7 +52,7 @@ var CORSConfigDefault = CORSConfig{
 
 // CORS validates cfg and creates a CORS middleware. It rejects a wildcard
 // origin combined with credentials, origins that are not scheme://host[:port],
-// and a negative MaxAge. Requested headers are allowed only if listed in
+// origin patterns, and a negative MaxAge. Requested headers are allowed only if listed in
 // AllowHeaders, and a preflight for a method not in AllowMethods receives no
 // allow headers.
 //
@@ -75,6 +77,11 @@ func CORS(cfg CORSConfig) (gofi.MiddlewareFunc, error) {
 		}
 	} else {
 		for _, o := range splitList(cfg.AllowOrigins) {
+			// Origins are compared exactly, so "https://*.example.com"
+			// would only match a browser that sent that literal string.
+			if strings.Contains(o, "*") {
+				return nil, fmt.Errorf("gofi/middleware: CORS origin %q: patterns are not supported, list each origin", o)
+			}
 			u, err := url.Parse(o)
 			if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
 				return nil, fmt.Errorf("gofi/middleware: invalid CORS origin %q", o)

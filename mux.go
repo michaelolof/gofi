@@ -549,15 +549,13 @@ func (s *serveMux) RegisterBodyParser(list ...BodyParser) {
 // "." are not served, and directories are served only through an index.html.
 // If root cannot be opened, the routes answer 404 and the error is logged.
 func (s *serveMux) Static(prefix, root string) {
-	if s.prefix != "" {
-		prefix = joinPath(s.prefix, prefix)
-	}
-
 	if !strings.HasSuffix(prefix, "/") {
 		prefix += "/"
 	}
 
-	handler := newStaticHandler(prefix, root)
+	// s.method adds the Route prefix to the pattern; the handler strips the
+	// full prefix from the request path.
+	handler := newStaticHandler(joinPath(s.prefix, prefix), root)
 	s.method("GET", prefix+"*filepath", RouteOptions{Handler: handler})
 	s.method("HEAD", prefix+"*filepath", RouteOptions{Handler: handler})
 }

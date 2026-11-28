@@ -14,6 +14,12 @@ func TestStringRules(t *testing.T) {
 		invalid []any
 	}{
 		{
+			name:    "NotEmpty",
+			rule:    IsNotEmpty,
+			valid:   []any{"a", 1, []string{"x"}, []any{1}, map[string]int{"a": 1}, [1]int{0}},
+			invalid: []any{"", 0, []string{}, []any{}, map[string]string{}, [0]int{}},
+		},
+		{
 			name:    "Contains",
 			rule:    Contains,
 			options: []any{"bar"},

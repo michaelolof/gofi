@@ -726,7 +726,7 @@ Form and multipart fields read these types from text:
 |---|---|
 | `time.Time`, `*time.Time`, `[]time.Time` | Text in the field's `pattern` layout (default RFC 3339). Anything else is a 400. |
 | `[]byte`, `[N]byte` and pointers to them | Base64, as in JSON. A `[N]byte` of the wrong length is a 400. |
-| Any other fixed-size array, such as `[2]int` | Not supported: a 400 when the value is sent. |
+| Any other fixed-size array, such as `[2]int` or `[2]Item` | Not supported: a 400 when the value is sent. |
 
 `default` tags aren't applied in form and multipart bodies.
 
@@ -739,6 +739,10 @@ You can serve static files from a directory using the `Static` method:
 // e.g. GET /assets/style.css -> ./public/style.css
 r.Static("/assets", "./public")
 ```
+
+Inside `r.Route`, the prefix is relative to the route, like any other path:
+`r.Route("/app", func(r gofi.Router) { r.Static("/assets", "./public") })` serves
+`GET /app/assets/style.css`.
 
 ## Server Limits
 
@@ -1205,6 +1209,10 @@ Gofi differs from `encoding/json` here:
 A response header must be text: a primitive type, `time.Time`, a custom spec or a pointer to one of
 these. A nil pointer writes nothing, unless the field has a `default`. Anything else panics when the
 route is registered.
+
+A response cookie is a primitive type or an `http.Cookie`, or a pointer to one. A nil `*http.Cookie`
+or a zero `http.Cookie` sets no cookie. A cookie without a valid name, such as an `http.Cookie` whose
+`Name` is empty, is a 500.
 
 ### Body parsers
 

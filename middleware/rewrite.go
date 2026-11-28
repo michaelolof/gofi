@@ -59,7 +59,9 @@ func Rewrite(config ...RewriteConfig) gofi.MiddlewareFunc {
 		if rule, ok := matchPrefixRule(wildcardRules, path); ok {
 			prefix, replacement := rule.prefix, rule.replacement
 			{
-				capture := path[len(prefix):]
+				// The capture is decoded and SetPath decodes again, so escape
+				// '%' to keep "%252e%252e" from becoming "..".
+				capture := strings.ReplaceAll(path[len(prefix):], "%", "%25")
 				target := strings.ReplaceAll(replacement, "$1", capture)
 				target = strings.ReplaceAll(target, "//", "/")
 

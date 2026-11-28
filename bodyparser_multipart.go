@@ -90,11 +90,7 @@ func (m *MultipartBodyParser) ValidateAndDecodeRequest(r io.ReadCloser, opts Req
 		return newErrReport(RequestErr, schemaBody, "", "typeMismatch", errors.New("multipart body must be a struct"))
 	}
 
-	if opts.ShouldBind && opts.Body != nil {
-		bodyStruct := m.getFieldStruct(*opts.Body, string(schemaBody))
-		if bodyStruct.Kind() == reflect.Pointer {
-			bodyStruct = bodyStruct.Elem()
-		}
+	if bodyStruct := formBodyTarget(opts); bodyStruct.IsValid() {
 		// Capture custom specs for use in parseVal closures
 		customSpecs := opts.Context.CustomSpecs()
 		for key, rule := range opts.SchemaRules.properties {
@@ -107,12 +103,7 @@ func (m *MultipartBodyParser) ValidateAndDecodeRequest(r io.ReadCloser, opts Req
 			hasNested := false
 			if rule.kind == reflect.Slice || rule.kind == reflect.Array || rule.kind == reflect.Struct {
 				prefix := key + "."
-				for k := range form.Value {
-					if strings.HasPrefix(k, prefix) {
-						hasNested = true
-						break
-					}
-				}
+				hasNested = formHasPrefix(form.Value, prefix)
 				// Nested binding only reads text, so a file here would be dropped.
 				for k := range form.File {
 					if strings.HasPrefix(k, prefix) {
@@ -198,54 +189,11 @@ func (m *MultipartBodyParser) ValidateAndDecodeRequest(r io.ReadCloser, opts Req
 				}
 
 				if elemRule.kind == reflect.Struct && elemRule.format != utils.TimeObjectFormat {
-					i := 0
-					var nslice reflect.Value
-					sliceType := fieldVal.Type()
-					if sliceType.Kind() == reflect.Pointer {
-						sliceType = sliceType.Elem()
-					}
-					nslice = reflect.MakeSlice(sliceType, 0, 10)
-
-					for {
-						prefix := fmt.Sprintf("%s.%d.", key, i)
-						prefixFound := false
-						for k := range form.Value {
-							if strings.HasPrefix(k, prefix) {
-								prefixFound = true
-								break
-							}
-						}
-						if !prefixFound {
-							for k := range form.File {
-								if strings.HasPrefix(k, prefix) {
-									prefixFound = true
-									break
-								}
-							}
-						}
-						if !prefixFound {
-							break
-						}
-
-						istrct := reflect.New(sliceType.Elem()).Elem()
-						subForm := make(map[string][]string)
-						for k, v := range form.Value {
-							if strings.HasPrefix(k, prefix) {
-								subForm[strings.TrimPrefix(k, prefix)] = v
-							}
-						}
-
-						if err := m.bindStruct(subForm, istrct, elemRule, customSpecs, fmt.Sprintf("%s.%d", key, i)); err != nil {
-							return err
-						}
-						nslice = reflect.Append(nslice, istrct)
-						i++
-					}
-
-					if i == 0 && rule.required && !rule.present {
-						return newErrReport(RequestErr, schemaBody, key, "required", errors.New("value must not be empty"))
-					}
-					if err := m.bindValue(fieldVal, nslice.Interface()); err != nil {
+					// Files under key.* were refused above, so the text values
+					// hold every item.
+					if err := bindFormStructList(form.Value, fieldVal, key, key, rule, func(fields []formField, item reflect.Value, name string) error {
+						return m.bindStruct(formSubForm(fields), item, elemRule, customSpecs, name)
+					}); err != nil {
 						return err
 					}
 					continue
@@ -275,6 +223,9 @@ func (m *MultipartBodyParser) ValidateAndDecodeRequest(r io.ReadCloser, opts Req
 					if err := m.bindValue(slice.Index(i), val); err != nil {
 						return newErrReport(RequestErr, schemaBody, fmt.Sprintf("%s.%d", key, i), "typeMismatch", err)
 					}
+				}
+				if err := runValidation(slice.Interface(), RequestErr, schemaBody, key, rule.rules); err != nil {
+					return err
 				}
 				if err := m.bindValue(fieldVal, slice.Interface()); err != nil {
 					return newErrReport(RequestErr, schemaBody, key, "typeMismatch", err)
@@ -351,15 +302,13 @@ func (m *MultipartBodyParser) bindStruct(form map[string][]string, dest reflect.
 	for key, rule := range rules.properties {
 		name := path + "." + key
 		vals, ok := form[key]
-		if !ok {
-			if rule.kind == reflect.Slice || rule.kind == reflect.Array || rule.kind == reflect.Struct {
-				// Continue
-			} else {
-				if rule.required || rule.present {
-					return newErrReport(RequestErr, schemaBody, name, "required", errors.New("field is required"))
-				}
-				continue
+		// A missing field is checked for presence exactly as at the top level;
+		// lists and structs are missing only when no key.* field was sent.
+		if !ok && !((rule.kind == reflect.Slice || rule.kind == reflect.Array || rule.kind == reflect.Struct) && formHasPrefix(form, key+".")) {
+			if rule.required || rule.present {
+				return newErrReport(RequestErr, schemaBody, name, "required", errors.New("field is required"))
 			}
+			continue
 		}
 
 		fieldVal, err := formBindField(dest, rule, name)
@@ -408,44 +357,10 @@ func (m *MultipartBodyParser) bindStruct(form map[string][]string, dest reflect.
 				elemRule = &RuleDef{kind: fieldVal.Type().Elem().Kind()}
 			}
 			if elemRule.kind == reflect.Struct && elemRule.format != utils.TimeObjectFormat {
-				i := 0
-				var nslice reflect.Value
-				sliceType := fieldVal.Type()
-				if sliceType.Kind() == reflect.Pointer {
-					sliceType = sliceType.Elem()
-				}
-				nslice = reflect.MakeSlice(sliceType, 0, 10)
-
-				for {
-					prefix := fmt.Sprintf("%s.%d.", key, i)
-					found := false
-					for k := range form {
-						if strings.HasPrefix(k, prefix) {
-							found = true
-							break
-						}
-					}
-					if !found {
-						break
-					}
-
-					istrct := reflect.New(sliceType.Elem()).Elem()
-					subForm := make(map[string][]string)
-					for k, v := range form {
-						if strings.HasPrefix(k, prefix) {
-							subForm[strings.TrimPrefix(k, prefix)] = v
-						}
-					}
-
-					if err := m.bindStruct(subForm, istrct, elemRule, customSpecs, fmt.Sprintf("%s.%d", name, i)); err != nil {
-						return err
-					}
-
-					nslice = reflect.Append(nslice, istrct)
-					i++
-				}
-				if err := m.bindValue(fieldVal, nslice.Interface()); err != nil {
-					return newErrReport(RequestErr, schemaBody, name, "typeMismatch", err)
+				if err := bindFormStructList(form, fieldVal, key, name, rule, func(fields []formField, item reflect.Value, name string) error {
+					return m.bindStruct(formSubForm(fields), item, elemRule, customSpecs, name)
+				}); err != nil {
+					return err
 				}
 			} else {
 				sliceType := fieldVal.Type()
@@ -463,6 +378,9 @@ func (m *MultipartBodyParser) bindStruct(form map[string][]string, dest reflect.
 					if err := bindScalar(slice.Index(i), v, elemRule, fmt.Sprintf("%s.%d", name, i)); err != nil {
 						return err
 					}
+				}
+				if err := runValidation(slice.Interface(), RequestErr, schemaBody, name, rule.rules); err != nil {
+					return err
 				}
 				if err := m.bindValue(fieldVal, slice.Interface()); err != nil {
 					return newErrReport(RequestErr, schemaBody, name, "typeMismatch", err)
@@ -504,14 +422,4 @@ func (m *MultipartBodyParser) bindStruct(form map[string][]string, dest reflect.
 
 func (m *MultipartBodyParser) ValidateAndEncodeResponse(s any, opts ResponseOptions) ([]byte, error) {
 	return nil, errors.New("multipart body parser does not support response encoding")
-}
-
-func (m *MultipartBodyParser) getFieldStruct(strct reflect.Value, fieldname string) reflect.Value {
-	if strct.Kind() == reflect.Pointer {
-		strct = strct.Elem()
-	}
-	if strct.Kind() != reflect.Struct {
-		return reflect.Value{}
-	}
-	return strct.FieldByName(fieldname)
 }

@@ -877,6 +877,54 @@ func TestBody_Map(t *testing.T) {
 	assert.Nil(t, err)
 }
 
+// Rules on a map field count its entries, as the OpenAPI document's
+// minProperties and maxProperties say, whether or not the body is bound.
+func TestBody_MapRules(t *testing.T) {
+	type mapRulesSchema struct {
+		Request struct {
+			Body struct {
+				Labels map[string]string `json:"labels" validate:"max=2"`
+				Tags   map[string]int    `json:"tags" validate:"min=1"`
+				Meta   map[string]string `json:"meta" validate:"not_empty"`
+			}
+		}
+	}
+	call := func(t *testing.T, body string, bind bool) *InjectResponse {
+		t.Helper()
+		resp, err := NewRouter().Inject(InjectOptions{
+			Method:  "POST",
+			Path:    "/map",
+			Headers: map[string]string{"Content-Type": "application/json"},
+			Body:    strings.NewReader(body),
+			Handler: &RouteOptions{Schema: &mapRulesSchema{}, Handler: func(c Context) error {
+				if bind {
+					if _, err := ValidateAndBind[mapRulesSchema](c); err != nil {
+						return err
+					}
+				} else if err := Validate(c); err != nil {
+					return err
+				}
+				return c.SendString(200, "ok")
+			}},
+		})
+		require.NoError(t, err)
+		return resp
+	}
+	for _, bind := range []bool{true, false} {
+		for body, field := range map[string]string{
+			`{"labels":{"a":"1","b":"2","c":"3"}}`: "labels",
+			`{"tags":{}}`:                          "tags",
+			`{"meta":{}}`:                          "meta",
+		} {
+			resp := call(t, body, bind)
+			assert.Equal(t, 400, resp.StatusCode, "bind=%v %s", bind, body)
+			assert.Contains(t, string(resp.Body), "Body("+field+")", "bind=%v %s", bind, body)
+		}
+		resp := call(t, `{"labels":{"a":"1","b":"2"},"tags":{"x":1},"meta":{"k":"v"}}`, bind)
+		assert.Equal(t, 200, resp.StatusCode, "bind=%v %s", bind, resp.Body)
+	}
+}
+
 func TestBody_Nested(t *testing.T) {
 	type nestedSchema struct {
 		Request struct {
@@ -3237,6 +3285,259 @@ func TestFormAndMultipart_NestedFieldsRunRules(t *testing.T) {
 				assert.Contains(t, string(resp.Body), "Body(n.r)")
 			})
 		}
+	})
+}
+
+// Form and multipart bodies run the rules a JSON body runs: rules on whole
+// lists, presence of nested fields, and every rule under Validate, which binds
+// nothing. Struct lists are read in one pass and end at the first missing index.
+func TestFormAndMultipart_RulesMatchJSON(t *testing.T) {
+	bodies := func(fields [][2]string) map[string]TestOptions {
+		var form []string
+		var multi strings.Builder
+		for _, f := range fields {
+			form = append(form, f[0]+"="+f[1])
+			multi.WriteString("--XX\r\nContent-Disposition: form-data; name=\"" + f[0] + "\"\r\n\r\n" + f[1] + "\r\n")
+		}
+		multi.WriteString("--XX--\r\n")
+		return map[string]TestOptions{
+			"form":      {Headers: specFormHeaders, Body: strings.NewReader(strings.Join(form, "&"))},
+			"multipart": {Headers: specMultipartHeaders, Body: strings.NewReader(multi.String())},
+		}
+	}
+	rejects := func(t *testing.T, resp *InjectResponse, field string) {
+		t.Helper()
+		assert.Equal(t, 400, resp.StatusCode, string(resp.Body))
+		assert.Contains(t, string(resp.Body), "Body("+field+")")
+	}
+
+	t.Run("list rules", func(t *testing.T) {
+		type schema struct {
+			Request struct {
+				Body struct {
+					Tags  []string `json:"tags" validate:"max=2"`
+					Items []struct {
+						V string `json:"v"`
+					} `json:"items" validate:"max=2"`
+					N struct {
+						Tags []string `json:"tags" validate:"max=2"`
+						L    []struct {
+							V string `json:"v"`
+						} `json:"l" validate:"max=2"`
+					} `json:"n"`
+				}
+			}
+		}
+		for field, fields := range map[string][][2]string{
+			"tags":   {{"tags", "a"}, {"tags", "b"}, {"tags", "c"}},
+			"items":  {{"items.0.v", "a"}, {"items.1.v", "b"}, {"items.2.v", "c"}},
+			"n.tags": {{"n.tags", "a"}, {"n.tags", "b"}, {"n.tags", "c"}},
+			"n.l":    {{"n.l.0.v", "a"}, {"n.l.1.v", "b"}, {"n.l.2.v", "c"}},
+		} {
+			for name, opts := range bodies(fields) {
+				t.Run(field+"/"+name, func(t *testing.T) {
+					s, resp, err := specRouteCall[schema](t, opts)
+					require.NoError(t, err)
+					assert.Nil(t, s, "the handler must not run")
+					rejects(t, resp, field)
+				})
+			}
+		}
+		for name, opts := range bodies([][2]string{{"tags", "a"}, {"tags", "b"}, {"items.0.v", "a"}, {"items.1.v", "b"}}) {
+			t.Run("within the limit/"+name, func(t *testing.T) {
+				s, resp, err := specRouteCall[schema](t, opts)
+				require.NoError(t, err)
+				require.Equal(t, 200, resp.StatusCode, string(resp.Body))
+				assert.Equal(t, []string{"a", "b"}, s.Request.Body.Tags)
+				assert.Len(t, s.Request.Body.Items, 2)
+			})
+		}
+	})
+
+	t.Run("nested presence", func(t *testing.T) {
+		type listSchema struct {
+			Request struct {
+				Body struct {
+					N struct {
+						Name string   `json:"name"`
+						Tags []string `json:"tags" validate:"required"`
+					} `json:"n"`
+				}
+			}
+		}
+		type structListSchema struct {
+			Request struct {
+				Body struct {
+					N struct {
+						Name string `json:"name"`
+						L    []struct {
+							V string `json:"v"`
+						} `json:"l" validate:"required"`
+					} `json:"n"`
+				}
+			}
+		}
+		type structSchema struct {
+			Request struct {
+				Body struct {
+					N struct {
+						Name string `json:"name"`
+						R    struct {
+							V string `json:"v"`
+						} `json:"r" validate:"required"`
+					} `json:"n"`
+				}
+			}
+		}
+		type optionalSchema struct {
+			Request struct {
+				Body struct {
+					N struct {
+						Other string `json:"other"`
+						O     struct {
+							V string `json:"v" validate:"required"`
+						} `json:"o"`
+					} `json:"n"`
+				}
+			}
+		}
+		for name, opts := range bodies([][2]string{{"n.name", "x"}}) {
+			t.Run("required list/"+name, func(t *testing.T) {
+				_, resp, err := specRouteCall[listSchema](t, opts)
+				require.NoError(t, err)
+				rejects(t, resp, "n.tags")
+			})
+		}
+		for name, opts := range bodies([][2]string{{"n.name", "x"}}) {
+			t.Run("required struct list/"+name, func(t *testing.T) {
+				_, resp, err := specRouteCall[structListSchema](t, opts)
+				require.NoError(t, err)
+				rejects(t, resp, "n.l")
+			})
+		}
+		for name, opts := range bodies([][2]string{{"n.name", "x"}}) {
+			t.Run("required struct/"+name, func(t *testing.T) {
+				_, resp, err := specRouteCall[structSchema](t, opts)
+				require.NoError(t, err)
+				rejects(t, resp, "n.r")
+			})
+		}
+		// An optional nested struct that was not sent is not walked, as in JSON.
+		for name, opts := range bodies([][2]string{{"n.other", "x"}}) {
+			t.Run("optional struct/"+name, func(t *testing.T) {
+				_, resp, err := specRouteCall[optionalSchema](t, opts)
+				require.NoError(t, err)
+				assert.Equal(t, 200, resp.StatusCode, string(resp.Body))
+			})
+		}
+		_, resp, err := specRouteCall[optionalSchema](t, TestOptions{
+			Headers: map[string]string{"Content-Type": "application/json"},
+			Body:    strings.NewReader(`{"n":{"other":"x"}}`),
+		})
+		require.NoError(t, err)
+		assert.Equal(t, 200, resp.StatusCode, string(resp.Body))
+	})
+
+	t.Run("Validate runs the body rules", func(t *testing.T) {
+		type schema struct {
+			Request struct {
+				Body struct {
+					Name string   `json:"name" validate:"required,max=3"`
+					Tags []string `json:"tags" validate:"max=1"`
+				}
+			}
+		}
+		validate := func(t *testing.T, opts TestOptions) *InjectResponse {
+			t.Helper()
+			m := NewRouter()
+			m.Post("/v", RouteOptions{Schema: &schema{}, Handler: func(c Context) error {
+				if err := Validate(c); err != nil {
+					return err
+				}
+				return c.SendString(200, "ok")
+			}})
+			opts.Method, opts.Path = "POST", "/v"
+			resp, err := m.Test(opts)
+			require.NoError(t, err)
+			return resp
+		}
+		for _, tc := range []struct {
+			fields [][2]string
+			field  string
+		}{
+			{[][2]string{{"name", "toolong"}}, "name"},
+			{[][2]string{{"other", "x"}}, "name"},
+			{[][2]string{{"name", "abc"}, {"tags", "a"}, {"tags", "b"}}, "tags"},
+		} {
+			for name, opts := range bodies(tc.fields) {
+				t.Run(tc.field+"/"+name, func(t *testing.T) {
+					rejects(t, validate(t, opts), tc.field)
+				})
+			}
+		}
+		for name, opts := range bodies([][2]string{{"name", "abc"}, {"tags", "a"}}) {
+			t.Run("valid/"+name, func(t *testing.T) {
+				resp := validate(t, opts)
+				assert.Equal(t, 200, resp.StatusCode, string(resp.Body))
+			})
+		}
+		// JSON sent with a form content type is read as a form, so its rules
+		// still run and the field is missing.
+		rejects(t, validate(t, TestOptions{Headers: specFormHeaders, Body: strings.NewReader(`{"name":"this-is-too-long"}`)}), "name")
+	})
+
+	t.Run("fixed-size struct array is refused", func(t *testing.T) {
+		type schema struct {
+			Request struct {
+				Body struct {
+					Items [2]struct {
+						V string `json:"v"`
+					} `json:"items"`
+				}
+			}
+		}
+		for name, opts := range bodies([][2]string{{"items.0.v", "a"}}) {
+			t.Run(name, func(t *testing.T) {
+				_, resp, err := specRouteCall[schema](t, opts)
+				require.NoError(t, err)
+				rejects(t, resp, "items")
+				assert.Contains(t, string(resp.Body), "can't fill")
+			})
+		}
+	})
+
+	t.Run("struct list indexes", func(t *testing.T) {
+		type schema struct {
+			Request struct {
+				Body struct {
+					L []struct {
+						V string `json:"v"`
+					} `json:"l"`
+				}
+			}
+		}
+		// "01" and "-0" are not indexes, and the list ends at the missing index 2.
+		for name, opts := range bodies([][2]string{{"l.0.v", "a"}, {"l.01.v", "x"}, {"l.-0.v", "y"}, {"l.1.v", "b"}, {"l.3.v", "after a gap"}}) {
+			t.Run(name, func(t *testing.T) {
+				s, resp, err := specRouteCall[schema](t, opts)
+				require.NoError(t, err)
+				require.Equal(t, 200, resp.StatusCode, string(resp.Body))
+				var got []string
+				for _, item := range s.Request.Body.L {
+					got = append(got, item.V)
+				}
+				assert.Equal(t, []string{"a", "b"}, got)
+			})
+		}
+		form := make([]string, 0, 1000)
+		for i := range 1000 {
+			form = append(form, fmt.Sprintf("l.%d.v=%d", i, i))
+		}
+		s, resp, err := specRouteCall[schema](t, TestOptions{Headers: specFormHeaders, Body: strings.NewReader(strings.Join(form, "&"))})
+		require.NoError(t, err)
+		require.Equal(t, 200, resp.StatusCode, string(resp.Body))
+		require.Len(t, s.Request.Body.L, 1000)
+		assert.Equal(t, "999", s.Request.Body.L[999].V)
 	})
 }
 

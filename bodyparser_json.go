@@ -589,6 +589,21 @@ func (j *JSONBodyParser) walkStruct(node *fastjson.Value, schemaField schemaFiel
 			return nil, mapErr
 		}
 
+		// Map rules such as min, max and not_empty judge the number of
+		// entries. A validation-only request has no map, so it passes a
+		// stand-in of the same length.
+		if len(opts.SchemaRules.rules) > 0 {
+			var mapVal any
+			if opts.ShouldBind && opts.HasBody {
+				mapVal = opts.Body.Interface()
+			} else {
+				mapVal = make([]struct{}, obj.Len())
+			}
+			if err := runValidationLazy(mapVal, RequestErr, schemaField, path, opts.SchemaRules.rules); err != nil {
+				return nil, err
+			}
+		}
+
 		return &walkFinished, nil
 
 	case reflect.Slice, reflect.Array:

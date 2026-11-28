@@ -139,6 +139,14 @@ func TestSecurityWireRejectsAmbiguousFraming(t *testing.T) {
 		"missing host":                "GET /a HTTP/1.1\r\n\r\n",
 		"duplicate host":              "GET /a HTTP/1.1\r\nHost: x\r\nHost: y\r\n\r\n",
 		"HTTP/0.9 request line":       "GET /a\r\n\r\n",
+		// A net/http proxy reads the first Content-Type and fasthttp the last.
+		"conflicting content-type": "POST /a HTTP/1.1\r\nHost: x\r\nContent-Type: text/plain\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}",
+		// Framing overhead must not hide megabytes from the body limit. Five
+		// 4 KiB extensions pass fasthttp's 16 KiB overhead budget and still fit
+		// in the socket buffer, so the early rejection doesn't break the write.
+		"chunk extension overhead": "POST /a HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n" + strings.Repeat("1;"+strings.Repeat("a", 4096)+"\r\nx\r\n", 5) + "0\r\n\r\n",
+		"chunk size padding":       "POST /a HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n1" + strings.Repeat(" ", 20000) + "\r\nx\r\n0\r\n\r\n",
+		"userinfo in target":       "GET http://evil@x/a HTTP/1.1\r\nHost: x\r\n\r\n",
 	}
 	for name, raw := range cases {
 		t.Run(name, func(t *testing.T) {

@@ -238,7 +238,10 @@ type ErrBody struct {
   `multipart/form-data`, or your own body parser), with the value in a
   `default` tag. The declared type picks the body parser and is what the
   OpenAPI document shows. With none declared, Gofi assumes JSON and falls back
-  to the request's own `Content-Type` header.
+  to the request's own `Content-Type` header. Such a route therefore also
+  accepts form and multipart bodies, which a browser sends from another site
+  without a CORS preflight, so a JSON body is not CSRF protection: routes
+  authenticated by cookies use `gofimw.CSRF`.
 
 ---
 

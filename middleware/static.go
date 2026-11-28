@@ -118,7 +118,15 @@ func Static(config ...StaticConfig) gofi.MiddlewareFunc {
 			// Save the raw path before rewriting so the fallback restores the
 			// request exactly; reading c.Path() afterwards would see the rewrite.
 			originalPath = append(originalPath, uri.PathOriginal()...)
-			uri.SetPath(path)
+			// path is already decoded and SetPath decodes again, so escape
+			// '%': otherwise "%252e" passes the dotfile check above as "%2e"
+			// and the file server opens ".". Anything else that changes the
+			// path is refused rather than served.
+			uri.SetPath(strings.ReplaceAll(path, "%", "%25"))
+			if string(uri.Path()) != path {
+				uri.SetPathBytes(originalPath)
+				return c.Next()
+			}
 		}
 
 		// Delegate to fasthttp.FS handler

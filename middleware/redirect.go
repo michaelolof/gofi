@@ -10,8 +10,11 @@ import (
 // RedirectConfig defines the config for the Redirect middleware.
 type RedirectConfig struct {
 	// Rules defines a map of URL path conditions to their redirected variants.
-	// You can use string replacement for path segments.
-	// e.g., map[string]string{"/old": "/new", "/old/*": "/new/$1"}
+	// A pattern ending in "/*" matches that path and everything below it, and
+	// "$1" in the target is replaced by the rest of the path. Targets are
+	// paths or absolute URLs and are used as written.
+	// e.g., map[string]string{"/old": "/new", "/old/*": "/new/$1",
+	// "/blog/*": "https://blog.example.com/$1"}
 	// Optional. Default: nil
 	Rules map[string]string
 
@@ -71,10 +74,7 @@ func Redirect(config ...RedirectConfig) gofi.MiddlewareFunc {
 				// Apply capture to replacement template. The capture comes from the
 				// decoded request path, so re-escape it: CR/LF would otherwise split
 				// the response, and '\', '?' or '#' would change the target's meaning.
-				target := strings.ReplaceAll(replacement, "$1", escapeRedirectCapture(capture))
-
-				// Strip double slashes just in case the template was "/new$1" and capture was "/docs"
-				target = strings.ReplaceAll(target, "//", "/")
+				target := substituteCapture(replacement, escapeRedirectCapture(capture))
 
 				c.Writer().Header().Set("Location", target)
 				return c.SendString(cfg.StatusCode, "")
@@ -86,7 +86,33 @@ func Redirect(config ...RedirectConfig) gofi.MiddlewareFunc {
 }
 
 // escapeRedirectCapture percent-encodes a decoded path capture for use in a
-// Location header, keeping '/' separators.
+// Location header, keeping '/' separators. Repeated slashes are collapsed so
+// a capture can never start a protocol-relative "//host" target.
 func escapeRedirectCapture(capture string) string {
+	for strings.Contains(capture, "//") {
+		capture = strings.ReplaceAll(capture, "//", "/")
+	}
 	return (&url.URL{Path: capture}).EscapedPath()
+}
+
+// substituteCapture replaces each "$1" in the rule's target with capture.
+// Where the target already has a '/' before "$1", the capture's leading '/'
+// is dropped, so "/new/$1" with "/docs" gives "/new/docs". The rest of the
+// target is used as written, so "https://host/$1" keeps its "//".
+func substituteCapture(replacement, capture string) string {
+	var b strings.Builder
+	for {
+		i := strings.Index(replacement, "$1")
+		if i < 0 {
+			b.WriteString(replacement)
+			return b.String()
+		}
+		b.WriteString(replacement[:i])
+		if strings.HasSuffix(b.String(), "/") {
+			b.WriteString(strings.TrimPrefix(capture, "/"))
+		} else {
+			b.WriteString(capture)
+		}
+		replacement = replacement[i+2:]
+	}
 }

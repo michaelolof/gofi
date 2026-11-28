@@ -351,6 +351,86 @@ func TestSecurityStaticMiddlewarePrefixAndRestore(t *testing.T) {
 	}
 }
 
+// The prefixed path is decoded once by the request and was decoded again by
+// SetPath, so a double-encoded dot passed the dotfile check (F-28 bypass).
+func TestSecurityStaticMiddlewareDoubleEncodedDotfile(t *testing.T) {
+	dir := t.TempDir()
+	mustWrite(t, filepath.Join(dir, ".env"), "DB_PASSWORD=hunter2")
+	mustWrite(t, filepath.Join(dir, ".git", "config"), "[core] secret")
+	mustWrite(t, filepath.Join(dir, "sub", "a.txt"), "a")
+	mustWrite(t, filepath.Join(dir, "100%.txt"), "percent")
+
+	r := gofi.NewRouter()
+	r.Use(middleware.Static(middleware.StaticConfig{Root: dir, Prefix: "/public"}))
+	for _, p := range []string{"/public/%252eenv", "/public/%252egit/config", "/public/sub/%252e%252e/%252eenv", "/public/%25%32%65env"} {
+		resp, _ := r.Test(gofi.TestOptions{Method: "GET", Path: p})
+		if resp.StatusCode == http.StatusOK || strings.Contains(resp.BodyString(), "hunter2") || strings.Contains(resp.BodyString(), "secret") {
+			t.Errorf("GET %s served a dotfile: %d %q", p, resp.StatusCode, resp.BodyString())
+		}
+	}
+	// A file whose name holds '%' is still served.
+	if resp, _ := r.Test(gofi.TestOptions{Method: "GET", Path: "/public/100%25.txt"}); resp.StatusCode != http.StatusOK || resp.BodyString() != "percent" {
+		t.Errorf("GET /public/100%%25.txt: %d %q", resp.StatusCode, resp.BodyString())
+	}
+}
+
+// Rewrite substitutes the decoded capture, and SetPath decoded it again, so
+// "%252e%252e" became ".." and the path left the rewrite target.
+func TestSecurityRewriteDoesNotDecodeTwice(t *testing.T) {
+	r := gofi.NewRouter()
+	r.Use(middleware.Rewrite(middleware.RewriteConfig{Rules: map[string]string{"/a/*": "/b/$1"}}))
+	var seen string
+	r.Get("/a/*rest", gofi.RouteOptions{Handler: func(c gofi.Context) error {
+		seen = c.Path()
+		return c.SendString(200, "ok")
+	}})
+	for target, want := range map[string]string{
+		"/a/x":                 "/b/x",
+		"/a/%252e%252e/secret": "/b/%2e%2e/secret",
+		"/a/%2525":             "/b/%25",
+	} {
+		seen = ""
+		if _, err := r.Test(gofi.TestOptions{Method: "GET", Path: target}); err != nil {
+			t.Fatal(err)
+		}
+		if seen != want {
+			t.Errorf("GET %s: path after Rewrite is %q, want %q", target, seen, want)
+		}
+	}
+}
+
+// Compress deleted Content-Length, which fasthttp reads as zero for a stream,
+// so every streamed response was dropped. Streams are now left uncompressed.
+func TestSecurityCompressLeavesStreamsIntact(t *testing.T) {
+	s := gofi.NewFasthttpServer()
+	s.Router().Use(middleware.Compress())
+	s.Router().Get("/stream", gofi.RouteOptions{Handler: func(c gofi.Context) error {
+		return c.SetBodyStreamWriter(func(w *bufio.Writer) error {
+			for i := range 3 {
+				fmt.Fprintf(w, "event-%d\n", i)
+				if err := w.Flush(); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+	}})
+	s.Router().Get("/text", gofi.RouteOptions{Handler: func(c gofi.Context) error {
+		return c.SendString(200, strings.Repeat("compress me ", 100))
+	}})
+	addr := startServer(t, s)
+
+	for _, ae := range []string{"", "Accept-Encoding: gzip\r\n"} {
+		out := rawRequest(t, addr, "GET /stream HTTP/1.1\r\nHost: x\r\n"+ae+"Connection: close\r\n\r\n")
+		if !strings.HasPrefix(out, "HTTP/1.1 200 ") || !strings.Contains(out, "event-2") || strings.Contains(out, "Content-Encoding") {
+			t.Errorf("stream with %q: %q", strings.TrimSpace(ae), out)
+		}
+	}
+	if out := rawRequest(t, addr, "GET /text HTTP/1.1\r\nHost: x\r\nAccept-Encoding: gzip\r\nConnection: close\r\n\r\n"); !strings.Contains(out, "Content-Encoding: gzip") {
+		t.Errorf("a buffered response is still compressed: %q", out)
+	}
+}
+
 func TestSecurityRouterStaticHidesDotfilesAndListings(t *testing.T) {
 	dir := t.TempDir()
 	mustWrite(t, filepath.Join(dir, ".env"), "SECRET=1")
@@ -373,6 +453,31 @@ func TestSecurityRouterStaticHidesDotfilesAndListings(t *testing.T) {
 		resp, _ := r.Test(gofi.TestOptions{Method: "GET", Path: tc.path})
 		if resp.StatusCode != tc.status || (tc.body != "" && resp.BodyString() != tc.body) {
 			t.Errorf("GET %s: want %d %q, got %d %q", tc.path, tc.status, tc.body, resp.StatusCode, resp.BodyString())
+		}
+	}
+}
+
+// Static inside Route added the Route prefix twice, so nothing was served.
+func TestRouterStaticInsideRoute(t *testing.T) {
+	dir := t.TempDir()
+	mustWrite(t, filepath.Join(dir, "app.js"), "js")
+	mustWrite(t, filepath.Join(dir, ".env"), "SECRET=1")
+
+	r := gofi.NewRouter()
+	r.Route("/api", func(r gofi.Router) {
+		r.Static("/assets", dir)
+		r.Route("/v1", func(r gofi.Router) { r.Static("files", dir) })
+	})
+	for path, want := range map[string]int{
+		"/api/assets/app.js":          200,
+		"/api/v1/files/app.js":        200,
+		"/api/assets/.env":            http.StatusNotFound,
+		"/api/api/assets/app.js":      http.StatusNotFound,
+		"/api/v1/api/v1/files/app.js": http.StatusNotFound,
+	} {
+		resp, _ := r.Test(gofi.TestOptions{Method: "GET", Path: path})
+		if resp.StatusCode != want || (want == 200 && resp.BodyString() != "js") {
+			t.Errorf("GET %s: want %d, got %d %q", path, want, resp.StatusCode, resp.BodyString())
 		}
 	}
 }
@@ -1352,6 +1457,12 @@ func TestSecurityCORS(t *testing.T) {
 	if _, err := middleware.CORS(middleware.CORSConfig{AllowOrigins: "app.example"}); err == nil {
 		t.Error("origin without scheme accepted")
 	}
+	// Origins are compared exactly, so a pattern would never match.
+	for _, pattern := range []string{"https://*.example.com", "https://app.example, https://*"} {
+		if _, err := middleware.CORS(middleware.CORSConfig{AllowOrigins: pattern}); err == nil {
+			t.Errorf("origin pattern %q accepted", pattern)
+		}
+	}
 	strict, err := middleware.CORS(middleware.CORSConfig{AllowOrigins: "https://app.example", AllowMethods: "GET"})
 	if err != nil {
 		t.Fatal(err)
@@ -1540,6 +1651,31 @@ func TestSecurityRedirectRulesAreDeterministic(t *testing.T) {
 	}
 	if resp, _ := r.Test(gofi.TestOptions{Method: "GET", Path: "/docsearch"}); resp.BodyString() != "search" {
 		t.Fatalf("/docs/* matched /docsearch: %d %v", resp.StatusCode, resp.HeaderMap)
+	}
+}
+
+// Redirect collapsed every "//" in the target, so "https://" became
+// "https:/". Only the join between the target and the capture is collapsed.
+func TestRedirectKeepsTheTargetAsWritten(t *testing.T) {
+	r := gofi.NewRouter()
+	r.Use(middleware.Redirect(middleware.RedirectConfig{Rules: map[string]string{
+		"/old/*": "https://new.example.com/$1",
+		"/v1/*":  "/v2/$1",
+		"/x/*":   "/y$1",
+		"/go/*":  "$1",
+	}}))
+	for path, want := range map[string]string{
+		"/old/docs/a":   "https://new.example.com/docs/a",
+		"/old":          "https://new.example.com/",
+		"/v1/users/1":   "/v2/users/1",
+		"/v1":           "/v2/",
+		"/x/z":          "/y/z",
+		"/go//evil.com": "/evil.com",
+	} {
+		resp, _ := r.Test(gofi.TestOptions{Method: "GET", Path: path})
+		if loc := resp.Header("Location"); loc != want {
+			t.Errorf("GET %s: Location %q, want %q", path, loc, want)
+		}
 	}
 }
 

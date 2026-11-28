@@ -21,7 +21,9 @@ var CompressConfigDefault = CompressConfig{
 	Level: -1,
 }
 
-// Compress creates a new middleware handler
+// Compress creates a new middleware handler that compresses buffered response
+// bodies. Streamed bodies (SetBodyStreamWriter, SendStream) are sent
+// uncompressed.
 func Compress(config ...CompressConfig) gofi.MiddlewareFunc {
 	// Set default config
 	cfg := CompressConfigDefault
@@ -42,6 +44,12 @@ func Compress(config ...CompressConfig) gofi.MiddlewareFunc {
 		// Then apply compression to the response body
 		// We extract the underlying fasthttp RequestCtx from the Gofi Request adapter
 		fctx := c.Request().Context()
+
+		// A streamed body is produced after the handler returns, so it is
+		// sent uncompressed, as Cache and ETag leave streams alone.
+		if fctx.Response.IsBodyStream() {
+			return err
+		}
 
 		// The fascinating thing about fasthttp.CompressHandler is that it acts as a request middleware.
 		// Since we want to compress AFTER the handler runs, we can trick fasthttp into compressing
