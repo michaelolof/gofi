@@ -384,6 +384,18 @@ r.Use(func(c gofi.Context) error {
 })
 ```
 
+After `c.Next()` returns, `gofi.ResponseStatus(c)` reads the status the handler set, or 200 if it set
+none. When `Next` returns an error, the error handler hasn't run yet, so that status isn't the one
+the client receives:
+
+```go
+r.Use(func(c gofi.Context) error {
+    err := c.Next()
+    log.Println(c.Method(), c.Path(), gofi.ResponseStatus(c), err)
+    return err
+})
+```
+
 ### Using net/http Middlewares
 
 If you have existing `net/http` compatible middlewares (e.g., from Chi, Gorilla, or third-party libraries), you can use `gofi.WrapMiddleware` to convert them:
@@ -548,6 +560,21 @@ Supported UI templates:
 - `RapidDoc()`
 - `StopLight()`
 
+### Field examples
+
+An `example` tag sets a field's example in the document. On a primitive field it is the value as
+text. On a list, map or object field it is JSON text: a slice or array takes a JSON array, and a map
+or struct takes a JSON object. Anything else panics when the route is registered.
+
+```go
+Tags   []string          `json:"tags" validate:"required" example:"[\"a\",\"b\"]"`
+Labels map[string]string `json:"labels" validate:"required" example:"{\"k\":\"v\"}"`
+```
+
+An `example` on a `[]byte` (a base64 string), a `json.RawMessage`, or a type with its own
+`MarshalJSON` or `UnmarshalJSON` isn't read. On a field with a `spec`, the example is written in the
+type the spec documents.
+
 ### Documenting authentication
 
 OpenAPI ignores `Authorization` header parameters, so declare how clients
@@ -680,6 +707,27 @@ publicSpec := masterSpec.FilterByURL("/public")
 customSpec := masterSpec.Filter(func(path string) bool {
     return !strings.HasPrefix(path, "/legacy")
 })
+```
+
+### Listing routes
+
+The OpenAPI document leaves out hidden routes, so it can't stand in for a route list.
+`gofi.Routes(r)` lists every registered route in registration order: routes with and without a
+schema, hidden routes, routes registered inside `Route` and `Group`, and the `GET` and `HEAD` routes
+of a `Static` mount. Each `gofi.RouteInfo` holds the `Method`, the `Pattern` as registered with its
+prefixes (`/v1/users/:id`), and whether the route is `Hidden`. A test can walk it to check every
+route, not only the documented ones:
+
+```go
+for _, route := range gofi.Routes(r) {
+    resp, err := r.Test(gofi.TestOptions{Method: route.Method, Path: route.Pattern})
+    if err != nil {
+        t.Fatal(err)
+    }
+    if resp.Code() != http.StatusUnauthorized {
+        t.Errorf("%s %s answered %d without credentials", route.Method, route.Pattern, resp.Code())
+    }
+}
 ```
 
 ## Handling Form Data and File Uploads

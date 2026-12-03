@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"html"
 	"path"
+	"slices"
 	"strings"
 	"sync"
 )
@@ -431,6 +432,25 @@ func OpenAPISpec(r Router, opts DocsOptions) Docs {
 	}
 
 	return opts.getMatchingDocs(m, func(url string) bool { return true })
+}
+
+// RouteInfo describes one registered route.
+type RouteInfo struct {
+	Method  string // "GET"
+	Pattern string // as registered, prefixes included: "/v1/users/:id"
+	Hidden  bool   // Info.Hidden: the route is left out of the OpenAPI document
+}
+
+// Routes lists every route registered on r, in registration order: routes
+// with and without a Schema, hidden routes, routes registered through the
+// routers Route, Group and With return, and the GET and HEAD routes of a
+// Static mount. A Router that isn't gofi's returns nil.
+func Routes(r Router) []RouteInfo {
+	m, ok := r.(*serveMux)
+	if !ok {
+		return nil
+	}
+	return slices.Clone(*m.routes)
 }
 
 // Filter creates a shallow copy of Docs, retaining only the paths that

@@ -1,6 +1,7 @@
 package gofi
 
 import (
+	"encoding/json"
 	"fmt"
 	"reflect"
 	"regexp"
@@ -444,6 +445,29 @@ func specExample(specType, text string) any {
 	return text
 }
 
+// jsonExample reads the example tag on a list, map or object field as JSON
+// text, which must be a JSON array or object as want says. Anything else is a
+// registration mistake.
+func jsonExample(text, field, want string) any {
+	var v any
+	if json.Valid([]byte(text)) {
+		dec := json.NewDecoder(strings.NewReader(text))
+		dec.UseNumber()
+		_ = dec.Decode(&v)
+	}
+	switch v.(type) {
+	case []any:
+		if want == "array" {
+			return v
+		}
+	case map[string]any:
+		if want == "object" {
+			return v
+		}
+	}
+	panic(fmt.Sprintf("gofi: invalid example %q on field %s; it must be a JSON %s", text, field, want))
+}
+
 func (s *serveMux) getTypeInfo(typ reflect.Type, value any, name string, ruleDefs *RuleDef) openapiSchema {
 	return s.getTypeInfoRecursive(typ, value, name, ruleDefs)
 }
@@ -614,6 +638,9 @@ func (s *serveMux) getTypeInfoRecursive(typ reflect.Type, value any, name string
 				break
 			}
 			typeStr = "array"
+			if tag := ruleDefs.tags["example"]; len(tag) > 0 {
+				example = jsonExample(tag[0], name, "array")
+			}
 			_ruleDefs := getItemRuleDef(typ.Elem())
 			ruleDefs.append(_ruleDefs)
 			i := s.getTypeInfoRecursive(typ.Elem(), value, name, _ruleDefs)
@@ -624,6 +651,9 @@ func (s *serveMux) getTypeInfoRecursive(typ reflect.Type, value any, name string
 				panic(fmt.Sprintf("gofi: map field %s of type %s isn't supported; a map key must be a string type", name, typ))
 			}
 			typeStr = "object"
+			if tag := ruleDefs.tags["example"]; len(tag) > 0 && !utils.IsRawJSON(typ) {
+				example = jsonExample(tag[0], name, "object")
+			}
 			_ruleDefs := getItemRuleDef(typ.Elem())
 			ruleDefs.addProps(_ruleDefs)
 			i := s.getTypeInfoRecursive(typ.Elem(), value, name, _ruleDefs)
@@ -662,6 +692,9 @@ func (s *serveMux) getTypeInfoRecursive(typ reflect.Type, value any, name string
 
 			default:
 				typeStr = "object"
+				if tag := ruleDefs.tags["example"]; len(tag) > 0 && !utils.IsRawJSON(typ) {
+					example = jsonExample(tag[0], name, "object")
+				}
 				obj := reflect.ValueOf(value)
 				for _, sf := range reflect.VisibleFields(typ) {
 					if isPromotedEmbed(sf) || !sf.IsExported() {

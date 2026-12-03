@@ -111,3 +111,60 @@ func TestSoftConversion(t *testing.T) {
 		t.Fatalf("Inject returned error: %v", err)
 	}
 }
+
+// Middleware reads the status a handler set once Next returns.
+func TestResponseStatusAfterNext(t *testing.T) {
+	type created struct {
+		Created struct {
+			Body struct {
+				ID string `json:"id"`
+			}
+		}
+	}
+	var seen int
+	r := NewRouter()
+	r.Use(func(c Context) error {
+		err := c.Next()
+		seen = ResponseStatus(c)
+		return err
+	})
+	r.Post("/send", RouteOptions{Schema: &created{}, Handler: func(c Context) error {
+		var s created
+		s.Created.Body.ID = "1"
+		return c.Send(201, s.Created)
+	}})
+	r.Delete("/writer", RouteOptions{Handler: func(c Context) error {
+		c.Writer().WriteHeader(204)
+		return nil
+	}})
+	r.Get("/nothing", RouteOptions{Handler: func(c Context) error { return nil }})
+	r.Get("/error", RouteOptions{Handler: func(c Context) error { return NewHTTPError(409, "taken") }})
+
+	for _, tc := range []struct {
+		method, path string
+		seen, sent   int
+	}{
+		{"POST", "/send", 201, 201},
+		{"DELETE", "/writer", 204, 204},
+		{"GET", "/nothing", 200, 200},
+		// The error handler runs after the middleware returns, so the status
+		// read then isn't the one sent.
+		{"GET", "/error", 200, 409},
+	} {
+		seen = 0
+		resp, err := r.Test(TestOptions{Method: tc.method, Path: tc.path})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if seen != tc.seen || resp.Code() != tc.sent {
+			t.Errorf("%s %s: middleware read %d and %d was sent, want %d and %d", tc.method, tc.path, seen, resp.Code(), tc.seen, tc.sent)
+		}
+	}
+
+	// Context has a Context method, so it is embedded under another name.
+	type gofiContext = Context
+	type otherContext struct{ gofiContext }
+	if got := ResponseStatus(otherContext{}); got != 0 {
+		t.Errorf("a Context that isn't gofi's: got %d, want 0", got)
+	}
+}

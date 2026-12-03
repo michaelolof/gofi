@@ -100,6 +100,20 @@ func (e *jsonEncoder) encode(val reflect.Value, rules *RuleDef) error {
 	// Only types with methods can implement json.Marshaler or be a json.Number,
 	// and only []byte is base64-encoded, so most values skip the type cache entirely.
 	if t.NumMethod() > 0 {
+		if t == timePtrType && rules != nil && rules.format == utils.TimeObjectFormat {
+			// A *time.Time is written in its field's layout, as a time.Time
+			// is, rather than by its MarshalJSON.
+			if val.IsNil() {
+				e.buf.WriteString("null")
+				return nil
+			}
+			at := val.Elem()
+			if rules.pattern != "" && rules.pattern != time.RFC3339Nano {
+				e.writeString(timeValue(at).Format(rules.pattern))
+				return nil
+			}
+			return e.encodeTime(at)
+		}
 		if t == jsonNumberType {
 			text := val.String()
 			if text == "" {
@@ -459,6 +473,7 @@ var (
 	jsonUnmarshalerType = reflect.TypeFor[json.Unmarshaler]()
 	jsonNumberType      = reflect.TypeFor[json.Number]()
 	timeType            = reflect.TypeFor[time.Time]()
+	timePtrType         = reflect.TypeFor[*time.Time]()
 )
 
 func jsonTypeInfoFor(t reflect.Type) *jsonTypeInfo {

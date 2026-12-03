@@ -388,6 +388,19 @@ func ServerContext(c Context) stdcontext.Context {
 	return stdcontext.Background()
 }
 
+// ResponseStatus returns the status the response holds: the one set by Send,
+// SendString, SendBytes, SendStream or Writer().WriteHeader, or 200 when
+// nothing has set one. Middleware reads it after c.Next() returns, for
+// example to log the request. When Next returns an error, the router's error
+// handler has not run yet, so the status read then is not the one the client
+// receives. A Context that isn't gofi's returns 0.
+func ResponseStatus(c Context) int {
+	if cc, ok := c.(*context); ok {
+		return cc.fctx.Response.StatusCode()
+	}
+	return 0
+}
+
 // SetRequestContext replaces the Go context that c.Context() returns for the
 // rest of the request. Middleware that derives a deadline should restore the
 // previous context when its downstream chain returns. It rejects a nil

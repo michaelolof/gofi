@@ -299,3 +299,103 @@ func TestOpenAPISpec_ExampleAndDefaultOnSpecFields(t *testing.T) {
 	require.NoError(t, err)
 	assert.Contains(t, string(raw), `"example":"0123456789abcdef0123456789abcdef"`, "params keep their example too")
 }
+
+// Routes lists every route, documented or not, so a test can walk all of them.
+func TestRoutesListsEveryRoute(t *testing.T) {
+	type schema struct {
+		Ok struct {
+			Body struct {
+				ID string `json:"id"`
+			}
+		}
+	}
+	noop := func(c Context) error { return nil }
+	r := NewRouter()
+	r.Get("/documented", RouteOptions{Schema: &schema{}, Handler: noop})
+	r.Post("/hidden", RouteOptions{Schema: &schema{}, Info: Info{Hidden: true}, Handler: noop})
+	r.Delete("/plain", RouteOptions{Handler: noop})
+	r.Route("/v1", func(r Router) {
+		r.Get("/users/:id", RouteOptions{Handler: noop})
+		r.Group(func(r Router) {
+			r.Method("PATCH", "/users/:id", RouteOptions{Schema: &schema{}, Handler: noop})
+		})
+	})
+	r.Static("/assets", t.TempDir())
+
+	assert.Equal(t, []RouteInfo{
+		{Method: "GET", Pattern: "/documented"},
+		{Method: "POST", Pattern: "/hidden", Hidden: true},
+		{Method: "DELETE", Pattern: "/plain"},
+		{Method: "GET", Pattern: "/v1/users/:id"},
+		{Method: "PATCH", Pattern: "/v1/users/:id"},
+		{Method: "GET", Pattern: "/assets/*filepath"},
+		{Method: "HEAD", Pattern: "/assets/*filepath"},
+	}, Routes(r))
+
+	type otherRouter struct{ Router }
+	assert.Nil(t, Routes(otherRouter{}), "a Router that isn't gofi's has no route list")
+}
+
+// An example on a list, map or object was dropped because it doesn't parse as
+// a primitive. It is now read as JSON text.
+func TestOpenAPISpec_ExamplesOnListsMapsAndObjects(t *testing.T) {
+	type item struct {
+		N int `json:"n"`
+	}
+	type schema struct {
+		Request struct {
+			Body struct {
+				Tags   []string          `json:"tags" validate:"required" example:"[\"a\",\"b\"]"`
+				Labels map[string]string `json:"labels" validate:"required" example:"{\"k\":\"v\"}"`
+				Ptr    *[]string         `json:"ptr" example:"[\"c\"]"`
+				Pair   [2]int            `json:"pair" example:"[1,2]"`
+				Item   item              `json:"item" example:"{\"n\":1}"`
+				Bytes  []byte            `json:"bytes" example:"aGk="`
+				Raw    json.RawMessage   `json:"raw" example:"{\"r\":1}"`
+			}
+		}
+	}
+	r := NewRouter()
+	r.Post("/s", RouteOptions{Schema: &schema{}, Handler: func(c Context) error { return nil }})
+	props := dig(t, specJSON(t, r, DocsOptions{}), "paths", "/s", "post", "requestBody", "content", "application/json", "schema", "properties").(map[string]any)
+	example := func(field string) any {
+		t.Helper()
+		return props[field].(map[string]any)["example"]
+	}
+	assert.Equal(t, []any{"a", "b"}, example("tags"))
+	assert.Equal(t, map[string]any{"k": "v"}, example("labels"))
+	assert.Equal(t, []any{"c"}, example("ptr"))
+	assert.Equal(t, []any{1.0, 2.0}, example("pair"))
+	assert.Equal(t, map[string]any{"n": 1.0}, example("item"))
+	assert.Nil(t, example("bytes"), "a []byte is a base64 string, and is left as it was")
+	assert.Nil(t, example("raw"), "a json.RawMessage is left as it was")
+
+	type list struct {
+		Tags []string `json:"tags" example:"a,b"`
+	}
+	type listGivenObject struct {
+		Tags []string `json:"tags" example:"{}"`
+	}
+	type mapGivenList struct {
+		Labels map[string]string `json:"labels" example:"[\"k\"]"`
+	}
+	type objectGivenNull struct {
+		Item item `json:"item" example:"null"`
+	}
+	for want, register := range map[string]func(){
+		`gofi: invalid example "a,b" on field tags; it must be a JSON array`: func() { frRegister[struct{ Request struct{ Body list } }](NewRouter()) },
+		`gofi: invalid example "{}" on field tags; it must be a JSON array`: func() {
+			frRegister[struct {
+				Request struct{ Body listGivenObject }
+			}](NewRouter())
+		},
+		`gofi: invalid example "[\"k\"]" on field labels; it must be a JSON object`: func() { frRegister[struct{ Request struct{ Body mapGivenList } }](NewRouter()) },
+		`gofi: invalid example "null" on field item; it must be a JSON object`: func() {
+			frRegister[struct {
+				Request struct{ Body objectGivenNull }
+			}](NewRouter())
+		},
+	} {
+		assert.Equal(t, want, frPanics(register))
+	}
+}

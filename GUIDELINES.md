@@ -258,7 +258,9 @@ type ErrBody struct {
   `description`, `example`.
 - **TAG-5 (SHOULD)** Give request fields a `description` when the name alone
   does not say what is expected, and an `example` for anything with a format
-  (IDs, dates, enums).
+  (IDs, dates, enums). On a list, map or object field the example is JSON
+  text, such as ``example:"[\"a\",\"b\"]"``; one that is not a JSON array (for
+  a list) or object (for a map or struct) panics when the route is registered.
 - **TAG-6 (MUST)** Use only rules Gofi defines in `validate` (see
   [docs/validations.md](docs/validations.md)) or rules you registered with
   `RegisterValidator` before the routes that use them. Route registration
@@ -272,9 +274,9 @@ type ErrBody struct {
   work as in `encoding/json`.
 - **TAG-8 (MUST)** Path parameters are `:name` in the route pattern and
   `json:"name"` in `Request.Path`. Never `{name}`.
-- **TAG-9 (SHOULD)** On a `time.Time` field, `pattern` is the Go layout Gofi
-  uses to parse the value from requests and to format it in responses
-  (default RFC 3339). Leave it out for RFC 3339 timestamps. Use
+- **TAG-9 (SHOULD)** On a `time.Time` or `*time.Time` field, `pattern` is the
+  Go layout Gofi uses to parse the value from requests and to format it in
+  responses (default RFC 3339). Leave it out for RFC 3339 timestamps. Use
   `pattern:"2006-01-02"` for dates. For any other layout, also add an
   `example` in that layout so clients see the expected shape: OpenAPI has no
   way to describe a Go layout, so Gofi documents RFC 3339 layouts as
@@ -942,7 +944,8 @@ returns.
   fasthttp request, not the request's `context.Context`. When you genuinely
   need fasthttp itself (the peer address, the raw response), call
   `c.Request().FastHTTPContext()`, which says so. For the client IP, use
-  `gofi.ClientIP(c)`.
+  `gofi.ClientIP(c)`, and for the response status after `c.Next()`, use
+  `gofi.ResponseStatus(c)`.
 - **CTX-3 (MUST)** Before starting a goroutine that uses request data, call
   `c.Copy()` and give the goroutine the copy. Its `Context()` is
   `context.Background()`: not cancelled when the request ends, and carrying

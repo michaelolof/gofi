@@ -430,3 +430,32 @@ func TestTestAndInject_UseTheCallersHostHeader(t *testing.T) {
 		t.Errorf("Inject: expected host webhooks.test, got %q", injected.BodyString())
 	}
 }
+
+// Meta was stored per path, so a second method on the path replaced the
+// first one's. Each method now keeps its own.
+func TestRouteMetaIsPerMethod(t *testing.T) {
+	r := NewRouter()
+	this := func(c Context) error {
+		meta, ok := c.Meta().This()
+		if !ok {
+			return c.SendString(500, "no meta")
+		}
+		return c.SendString(200, meta.(string))
+	}
+	r.Get("/items", RouteOptions{Meta: "get-meta", Handler: this})
+	r.Post("/items", RouteOptions{Meta: "post-meta", Handler: this})
+
+	want := map[string]map[string]any{"/items": {"get": "get-meta", "post": "post-meta"}}
+	if got := r.Meta().All(); len(got) != 1 || len(got["/items"]) != 2 || got["/items"]["get"] != want["/items"]["get"] || got["/items"]["post"] != want["/items"]["post"] {
+		t.Errorf("Meta().All() = %v, want %v", got, want)
+	}
+	for method, meta := range map[string]string{"GET": "get-meta", "POST": "post-meta"} {
+		resp, err := r.Test(TestOptions{Method: method, Path: "/items"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if resp.Code() != 200 || resp.BodyString() != meta {
+			t.Errorf("%s /items: This() gave %d %q, want %q", method, resp.Code(), resp.BodyString(), meta)
+		}
+	}
+}

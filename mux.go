@@ -52,12 +52,16 @@ func joinPath(prefix, path string) string {
 
 type serveMux struct {
 	// compiling holds the named types being compiled, to catch recursive ones.
-	compiling         []reflect.Type
-	trees             map[string]*node
-	rOpts             *RouteOptions
-	opts              *muxOptions
-	paths             docsPaths
-	routeMeta         metaMap
+	compiling []reflect.Type
+	trees     map[string]*node
+	rOpts     *RouteOptions
+	opts      *muxOptions
+	paths     docsPaths
+	routeMeta metaMap
+	// routes lists every registered route, in order. Like paths and
+	// routeMeta, it is shared by a router and the children With, Route and
+	// Group create.
+	routes            *[]RouteInfo
 	globalStore       GofiStore
 	middlewares       Middlewares
 	inlineMiddlewares Middlewares
@@ -990,8 +994,11 @@ func (s *serveMux) method(method string, path string, opts RouteOptions) {
 	}
 
 	if opts.Meta != nil {
-		v := map[string]any{strings.ToLower(method): opts.Meta}
-		s.routeMeta[path] = v
+		// Each method on a path keeps its own meta.
+		if s.routeMeta[path] == nil {
+			s.routeMeta[path] = map[string]any{}
+		}
+		s.routeMeta[path][strings.ToLower(method)] = opts.Meta
 	}
 
 	// Build the flat handler chain: global MW + inline MW + handler
@@ -1023,6 +1030,7 @@ func (s *serveMux) method(method string, path string, opts RouteOptions) {
 	}
 
 	root.addRoute(path, data)
+	*s.routes = append(*s.routes, RouteInfo{Method: method, Pattern: path, Hidden: opts.Info.Hidden})
 
 	// Update maxParams
 	if root.maxParams > s.maxParams {
@@ -1075,6 +1083,7 @@ func serveRouterBuilder(trees map[string]*node, paths docsPaths, rm metaMap, glo
 		trees:             trees,
 		paths:             paths,
 		routeMeta:         rm,
+		routes:            new([]RouteInfo),
 		globalStore:       globalStore,
 		middlewares:       m,
 		inlineMiddlewares: make(Middlewares, 0),

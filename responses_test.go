@@ -753,6 +753,21 @@ func TestGF06_DefaultsInResponseBodies(t *testing.T) {
 	}{}))
 }
 
+// A *time.Time was written by its own MarshalJSON, ignoring the field's
+// pattern. It now uses the pattern, as a time.Time does.
+func TestPointerTimesUseTheirPattern(t *testing.T) {
+	at := time.Date(2026, 11, 28, 10, 0, 0, 123456789, time.UTC)
+	frEqual(t, `{"required":"2026-11-28T10:00:00Z","optional":"2026-11-28T10:00:00Z"}`, frSend(t, struct {
+		Required time.Time  `json:"required" validate:"required" pattern:"2006-01-02T15:04:05Z07:00"`
+		Optional *time.Time `json:"optional" pattern:"2006-01-02T15:04:05Z07:00"`
+	}{Required: at, Optional: &at}))
+	frEqual(t, `{"day":"2026-11-28","unset":null,"plain":"2026-11-28T10:00:00.123456789Z"}`, frSend(t, struct {
+		Day   *time.Time `json:"day" pattern:"2006-01-02"`
+		Unset *time.Time `json:"unset" pattern:"2006-01-02"`
+		Plain *time.Time `json:"plain"`
+	}{Day: &at, Plain: &at}))
+}
+
 func TestGF21_NumberSpecsAreNotQuoted(t *testing.T) {
 	send := func(t *testing.T, specType string, val any) (int, string) {
 		t.Helper()

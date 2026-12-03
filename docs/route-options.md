@@ -156,9 +156,10 @@ var AdminRoute = gofi.DefineHandler(gofi.RouteOptions{
         "scope": "admin.read",
     },
     Handler: func(c gofi.Context) error {
-        scope := c.Meta().Get("scope")
+        meta, _ := c.Meta().This()
+        scope := meta.(map[string]any)["scope"].(string) // "admin.read"
         // ...
-        return nil
+        return c.SendString(200, scope)
     },
 })
 ```
