@@ -145,14 +145,26 @@ type fuzzSpecSchema struct {
 			Cents  specCents  `json:"cents" spec:"spec-cents"`
 			More   *specCents `json:"more" spec:"spec-cents"`
 			Count  specCents  `json:"count" spec:"spec-count"`
-			Name   specName   `json:"name" spec:"spec-unchecked"`
-			Alias  *specName  `json:"alias" spec:"spec-unchecked"`
+			Name   specName   `json:"name" spec:"spec-name"`
+			Alias  *specName  `json:"alias" spec:"spec-name"`
 			Scope  *specName  `json:"scope" spec:"spec-ptr"`
 			Vendor vendorType `json:"vendor" spec:"custom"`
 			UID    specID     `json:"uid" spec:"spec-unchecked-id"`
 			UCount *specCents `json:"ucount" spec:"spec-unchecked-count"`
-			None   specName   `json:"none" spec:"spec-none"`
 			PNone  *specName  `json:"pnone" spec:"spec-none"`
+
+			Money  specMoney            `json:"money" spec:"spec-money"`
+			PMoney *specMoney           `json:"pmoney" spec:"spec-money"`
+			Point  specPoint            `json:"point" spec:"spec-point"`
+			Order  specOrder            `json:"order" spec:"spec-order"`
+			IDs    []specID             `json:"ids" spec:"spec-id"`
+			Counts []specCents          `json:"counts" spec:"spec-count"`
+			PIDs   []*specID            `json:"pids" spec:"spec-id"`
+			Arr    [2]specName          `json:"arr" spec:"spec-name"`
+			ByName map[string]specID    `json:"byname" spec:"spec-id"`
+			Nested [][]specName         `json:"nested" spec:"spec-name"`
+			Moneys []specMoney          `json:"moneys" spec:"spec-money"`
+			MMoney map[string]specMoney `json:"mmoney" spec:"spec-money"`
 			N      struct {
 				V string `json:"v" validate:"min=3"`
 				I int    `json:"i"`
@@ -210,7 +222,10 @@ func FuzzBindJSONBody(f *testing.F) {
 	f.Add([]byte(`{"arr":"AQIDBA==","parr":"AQIDBA==","arrs":["AQIDBA=="]}`))
 	f.Add([]byte(`{"arr":"AQ=="}`))
 	f.Add([]byte(`{"arrs":["***",1]}`))
-	f.Add([]byte(`{"none":"x","pnone":"y"}`))
+	f.Add([]byte(`{"pnone":"y"}`))
+	f.Add([]byte(`{"money":{"amount":5,"currency":"NGN"},"pmoney":null,"point":[1,2],"order":{"id":"0123456789abcdef0123456789abcdef","total":{"amount":1,"currency":"USD"},"tags":["x"]}}`))
+	f.Add([]byte(`{"ids":["0123456789abcdef0123456789abcdef",null],"counts":[1,2],"pids":[null],"arr":["a","b","c"],"byname":{"a":null},"nested":[["a"],null]}`))
+	f.Add([]byte(`{"moneys":[{"amount":1,"currency":"NGN"},{}],"mmoney":{"a":{"amount":0}},"money":[1],"point":{"x":1}}`))
 	f.Add([]byte(`{"uid":1}`))
 	f.Add([]byte(`{"ucount":"x"}`))
 	simple := NewRouter()
@@ -229,6 +244,7 @@ func FuzzBindFormBody(f *testing.F) {
 	f.Add([]byte("name=%zz&count=-1&count=999999999999999999999&=&&&="))
 	f.Add([]byte("id=0123456789abcdef0123456789abcdef&opt=x&tags=a,b&labels=k=v&cents=12.34&more=5&count=7&name=n&alias=a&scope=s&vendor=v&id.x=1"))
 	f.Add([]byte("ucount=x"))
+	f.Add([]byte("ids=0123456789abcdef0123456789abcdef&ids=x&counts=1&counts=2&arr=a&money.amount=5&moneys.0.amount=1&mmoney.a=1&nested=a"))
 	r := NewRouter()
 	specs := NewRouter()
 	specs.RegisterSpec(specKindSpecs()...)

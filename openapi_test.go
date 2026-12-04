@@ -183,7 +183,7 @@ func TestOpenAPIGeneration(t *testing.T) {
 
 	t.Run("CustomSpecs", func(t *testing.T) {
 		r := newRouter()
-		r.RegisterSpec(&vendorSpec{})
+		r.RegisterSpec(UseSpec(vendorSpec{}))
 
 		type testSchema struct {
 			Request struct {

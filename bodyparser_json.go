@@ -145,7 +145,7 @@ func (j *JSONBodyParser) ValidateAndDecodeRequest(body io.ReadCloser, opts Reque
 	// The compiled schema already identifies primitive bodies. Structured JSON
 	// must not stringify the entire payload only to rediscover its schema kind.
 	// A custom spec decodes the value itself, so it takes the JSON path below.
-	if utils.IsPrimitiveKind(opts.SchemaRules.kind) && opts.SchemaRules.specKind == reflect.Invalid {
+	if utils.IsPrimitiveKind(opts.SchemaRules.kind) && opts.SchemaRules.spec == nil {
 		val, err := utils.PrimitiveFromStr(opts.SchemaRules.kind, string(bs))
 		if err != nil {
 			return newErrReport(RequestErr, schemaBody, "", "encoder", err)
@@ -254,17 +254,12 @@ func (j *JSONBodyParser) encodeResponse(buf *bytes.Buffer, opts ResponseOptions)
 		return nil
 	}
 
-	if opts.SchemaRules != nil {
-		kind := opts.SchemaRules.kind
-		if opts.SchemaRules.specKind != reflect.Invalid {
-			kind = opts.SchemaRules.specKind
-		}
-		if kind != body.Kind() {
-			return newErrReport(ResponseErr, schemaBody, "", "typeMismatch", errors.New("body schema and payload mismatch"))
-		}
+	// A spec checks the payload's type itself.
+	if opts.SchemaRules != nil && opts.SchemaRules.spec == nil && opts.SchemaRules.kind != body.Kind() {
+		return newErrReport(ResponseErr, schemaBody, "", "typeMismatch", errors.New("body schema and payload mismatch"))
 	}
 
-	e := jsonEncoder{buf: buf, specs: opts.Context.CustomSpecs()}
+	e := jsonEncoder{buf: buf}
 	if err := e.encode(opts.Body, opts.SchemaRules); err != nil {
 		return newErrReport(ResponseErr, schemaBody, "", "encoder", err)
 	}
@@ -280,14 +275,16 @@ func (j *JSONBodyParser) walkStruct(node *fastjson.Value, schemaField schemaFiel
 		return nil, newErrReport(RequestErr, schemaField, path.String(), "depth", errors.New("max recursion depth exceeded"))
 	}
 
-	// A custom spec decodes the JSON value itself, so a [16]byte ID or an int
-	// sent as text must reach spec.Decode rather than fail a read by Go kind.
-	spec, isSpec := opts.Context.CustomSpecs().Find(string(opts.SchemaRules.format))
+	// A custom spec's JSON form decides how the value is read, not the field's kind.
+	isSpec := opts.SchemaRules.spec != nil
 
 	var val any
 	var err error
 	if isSpec {
-		val, err = cont.GetSpecNode(node, opts.SchemaRules.specKind)
+		val = cont.EOF
+		if node != nil && node.Type() != fastjson.TypeNull {
+			val = node
+		}
 	} else if opts.SchemaRules.format == utils.RawJSONFormat && node != nil && node.Type() != fastjson.TypeNull {
 		val = node.MarshalTo(nil)
 	} else {
@@ -341,11 +338,21 @@ func (j *JSONBodyParser) walkStruct(node *fastjson.Value, schemaField schemaFiel
 		return &walkFinished, nil
 	}
 
-	// Check for custom spec types on body fields (e.g., struct fields tagged with spec:"custom")
 	if isSpec {
-		decoded, err := decodeSpecValue(spec, val)
+		var decoded any
+		switch {
+		case !fromDefault:
+			decoded, err = j.decodeSpecNode(node, schemaField, opts, path)
+		case opts.SchemaRules.defStr != "":
+			// Decoded again for each request, which then owns the value.
+			if decoded, err = opts.SchemaRules.decodeSpecText(opts.SchemaRules.defStr); err != nil {
+				err = newErrReport(RequestErr, schemaField, path.String(), "typeCast", err)
+			}
+		default:
+			decoded = opts.SchemaRules.spec.defVal
+		}
 		if err != nil {
-			return nil, newErrReport(RequestErr, schemaField, path.String(), "typeCast", err)
+			return nil, err
 		}
 
 		// nil means the spec found no value: the field stays unset.
@@ -361,9 +368,7 @@ func (j *JSONBodyParser) walkStruct(node *fastjson.Value, schemaField schemaFiel
 		}
 
 		if opts.ShouldBind && opts.HasBody {
-			if err = j.bindSpecValue(opts.Body, decoded); err != nil {
-				return nil, newErrReport(RequestErr, schemaField, path.String(), "decode", err)
-			}
+			bindSpecValue(opts.Body, decoded)
 		}
 
 		return &walkFinished, nil
@@ -571,6 +576,11 @@ func (j *JSONBodyParser) walkStruct(node *fastjson.Value, schemaField schemaFiel
 
 			ckey := string(key)
 			path.pushField(ckey)
+			if nullSpecItem(v, opts.SchemaRules.additionalProperties) {
+				mapErr = newErrReport(RequestErr, schemaField, path.String(), "typeMismatch", errNullItem)
+				path.pop()
+				return
+			}
 			copts := j.getFieldOptions(opts, cstrct, opts.SchemaRules.additionalProperties)
 			_, err := j.walkStruct(v, schemaBody, copts, path)
 			path.pop()
@@ -610,7 +620,7 @@ func (j *JSONBodyParser) walkStruct(node *fastjson.Value, schemaField schemaFiel
 		rules := opts.SchemaRules
 
 		switch true {
-		case utils.IsPrimitiveKind(opts.SchemaRules.item.kind) && opts.SchemaRules.item.format != utils.RawJSONFormat:
+		case utils.IsPrimitiveKind(opts.SchemaRules.item.kind) && opts.SchemaRules.item.format != utils.RawJSONFormat && opts.SchemaRules.item.spec == nil:
 			// Handle array of primitive values
 			arrNodes, err := node.Array()
 			if err != nil {
@@ -635,7 +645,7 @@ func (j *JSONBodyParser) walkStruct(node *fastjson.Value, schemaField schemaFiel
 
 			return &walkFinished, nil
 
-		case utils.NotPrimitiveKind(opts.SchemaRules.item.kind) || opts.SchemaRules.item.format == utils.RawJSONFormat:
+		case utils.NotPrimitiveKind(opts.SchemaRules.item.kind) || opts.SchemaRules.item.format == utils.RawJSONFormat || opts.SchemaRules.item.spec != nil:
 			// Handle array of Non primitives
 			arrNodes, err := node.Array()
 			if err != nil {
@@ -755,10 +765,19 @@ func (j *JSONBodyParser) walkStruct(node *fastjson.Value, schemaField schemaFiel
 	return &walkFinished, nil
 }
 
-// rejectNullElements fails an array of a primitive kind that holds a null, which
-// has no value to bind. A pointer element can hold it, and stays nil.
+var errNullItem = errors.New("a null element isn't allowed here; use a pointer element type to accept null")
+
+// nullSpecItem reports whether a list or map item is a null that its spec has no
+// value for. A pointer item can hold it, and stays nil.
+func nullSpecItem(node *fastjson.Value, item *RuleDef) bool {
+	return item.spec != nil && node.Type() == fastjson.TypeNull && item.typ.Kind() != reflect.Pointer
+}
+
+// rejectNullElements fails an array of a primitive kind or of spec values that
+// holds a null, which has no value to bind. A pointer element can hold it, and
+// stays nil.
 func rejectNullElements(nodes []*fastjson.Value, item *RuleDef, field schemaField, path *requestPath) error {
-	if !utils.IsPrimitiveKind(item.kind) || (item.typ != nil && item.typ.Kind() == reflect.Pointer) {
+	if (!utils.IsPrimitiveKind(item.kind) && item.spec == nil) || (item.typ != nil && item.typ.Kind() == reflect.Pointer) {
 		return nil
 	}
 	for i, node := range nodes {
@@ -766,7 +785,7 @@ func rejectNullElements(nodes []*fastjson.Value, item *RuleDef, field schemaFiel
 			path.pushIndex(i)
 			errPath := path.String()
 			path.pop()
-			return newErrReport(RequestErr, field, errPath, "typeMismatch", errors.New("a null element isn't allowed here; use a pointer element type to accept null"))
+			return newErrReport(RequestErr, field, errPath, "typeMismatch", errNullItem)
 		}
 	}
 	return nil
@@ -823,29 +842,17 @@ func bindDecodedBytes(field reflect.Value, decoded []byte) {
 	}
 }
 
-// bindSpecValue stores a custom spec's decoded value in field. Decode returns
-// the field's own type, or the type a pointer field points to, so that value
-// is assigned as is, whatever its kind. Anything else is converted as before.
-func (j *JSONBodyParser) bindSpecValue(field reflect.Value, decoded any) error {
+// bindSpecValue stores a custom spec's decoded value in field, which is of the
+// spec's type or a pointer to it. Registration checked that.
+func bindSpecValue(field reflect.Value, decoded any) {
 	v := reflect.ValueOf(decoded)
-	if !v.IsValid() {
-		return nil
+	if v.Type().AssignableTo(field.Type()) {
+		field.Set(v)
+		return
 	}
-
-	target := field
-	if field.Kind() == reflect.Pointer && v.Type().AssignableTo(field.Type().Elem()) {
-		if field.IsNil() {
-			field.Set(reflect.New(field.Type().Elem()))
-		}
-		target = field.Elem()
-	}
-
-	if v.Type().AssignableTo(target.Type()) {
-		target.Set(v)
-		return nil
-	}
-
-	return j.decodeFieldValue(field, decoded, "")
+	ptr := reflect.New(field.Type().Elem())
+	ptr.Elem().Set(v)
+	field.Set(ptr)
 }
 
 func (j *JSONBodyParser) decodeFieldValue(field reflect.Value, val any, timeLayout string) error {

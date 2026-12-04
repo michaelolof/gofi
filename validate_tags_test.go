@@ -1,6 +1,7 @@
 package gofi
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -320,6 +321,164 @@ func TestCompile_RejectsUnreadableParam(t *testing.T) {
 			}
 		}
 		assert.Empty(t, registrationPanic(nil, &skipped{}))
+	})
+}
+
+func TestCompile_SpecMustFitItsField(t *testing.T) {
+	type body[F any] struct {
+		Request struct {
+			Body struct {
+				V F `json:"v" spec:"spec-money"`
+			}
+		}
+	}
+	type raw []byte
+	type plain string
+	type self struct{ n int }
+
+	for name, tc := range map[string]struct {
+		schema any
+		want   string
+	}{
+		"another type":           {new(body[string]), `gofi: spec "spec-money" is for gofi.specMoney, but field v is string`},
+		"the JSON form":          {new(body[specMoneyJSON]), `gofi: spec "spec-money" is for gofi.specMoney, but field v is gofi.specMoneyJSON`},
+		"pointer to another":     {new(body[*string]), `gofi: spec "spec-money" is for gofi.specMoney, but field v is *string`},
+		"pointer to a pointer":   {new(body[**specMoney]), `gofi: spec "spec-money" is for gofi.specMoney, but field v is **gofi.specMoney`},
+		"list of another":        {new(body[[]string]), `gofi: spec "spec-money" is for gofi.specMoney, but field v is string`},
+		"map of another":         {new(body[map[string]int]), `gofi: spec "spec-money" is for gofi.specMoney, but field v is int`},
+		"map with other keys":    {new(body[map[int]specMoney]), `gofi: map field v of type map[int]gofi.specMoney isn't supported; a map key must be a string type`},
+		"bytes":                  {new(body[[]byte]), `gofi: spec "spec-money" is for gofi.specMoney, but field v is []uint8`},
+		"named bytes":            {new(body[raw]), `gofi: spec "spec-money" is for gofi.specMoney, but field v is gofi.raw`},
+		"raw JSON":               {new(body[json.RawMessage]), fmt.Sprintf(`gofi: spec "spec-money" is for gofi.specMoney, but field v is %T`, json.RawMessage{})},
+		"any":                    {new(body[any]), `gofi: spec "spec-money" is for gofi.specMoney, but field v is interface {}`},
+		"a struct that holds it": {new(body[struct{ M specMoney }]), `gofi: spec "spec-money" is for gofi.specMoney, but field v is struct { M gofi.specMoney }`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			assert.Equal(t, tc.want, registrationPanic(specKindSpecs(), tc.schema))
+		})
+	}
+
+	t.Run("a named type of the same kind", func(t *testing.T) {
+		type schema struct {
+			Request struct {
+				Query struct {
+					V plain `json:"v" spec:"spec-name"`
+				}
+			}
+		}
+		assert.Equal(t, `gofi: spec "spec-name" is for gofi.specName, but field v is gofi.plain`, registrationPanic(specKindSpecs(), &schema{}))
+	})
+
+	t.Run("an object spec in a param or header", func(t *testing.T) {
+		type query struct {
+			Request struct {
+				Query struct {
+					V specMoney `json:"v" spec:"spec-money"`
+				}
+			}
+		}
+		type path struct {
+			Request struct {
+				Path struct {
+					V *specPoint `json:"v" spec:"spec-point"`
+				}
+			}
+		}
+		type header struct {
+			Request struct {
+				Header struct {
+					V specMoney `json:"v" spec:"spec-money"`
+				}
+			}
+		}
+		type respHeader struct {
+			Ok struct {
+				Header struct {
+					V specMoney `json:"v" spec:"spec-money"`
+				}
+			}
+		}
+		type anyForm struct {
+			Request struct {
+				Query struct {
+					V specID `json:"v" spec:"spec-unchecked-id"`
+				}
+			}
+		}
+		type list struct {
+			Request struct {
+				Query struct {
+					V []specID `json:"v" spec:"spec-id"`
+				}
+			}
+		}
+		for want, schema := range map[string]any{
+			`gofi: query field V can't use spec "spec-money": its JSON form gofi.specMoneyJSON isn't text`:                        &query{},
+			`gofi: path field V can't use spec "spec-point": its JSON form []float64 isn't text`:                                  &path{},
+			`gofi: header field V can't use spec "spec-money": its JSON form gofi.specMoneyJSON isn't text`:                       &header{},
+			`gofi: response header field V can't use spec "spec-money": its JSON form gofi.specMoneyJSON isn't text`:              &respHeader{},
+			`gofi: query field V can't use spec "spec-unchecked-id": its JSON form interface {} isn't text`:                       &anyForm{},
+			`gofi: query field V of type []gofi.specID can't be read from text; use a primitive type, time.Time or a custom spec`: &list{},
+		} {
+			assert.Equal(t, want, registrationPanic(specKindSpecs(), schema))
+		}
+	})
+
+	t.Run("a default on an object spec", func(t *testing.T) {
+		type schema struct {
+			Request struct {
+				Body struct {
+					V specMoney `json:"v" spec:"spec-money" default:"{}"`
+				}
+			}
+		}
+		assert.Equal(t, `gofi: default tag on field V isn't supported, because the JSON form of spec "spec-money" isn't text`, registrationPanic(specKindSpecs(), &schema{}))
+	})
+
+	t.Run("an example that isn't the spec's JSON form", func(t *testing.T) {
+		type schema struct {
+			Request struct {
+				Body struct {
+					V specMoney `json:"v" spec:"spec-money" example:"five"`
+				}
+			}
+		}
+		assert.Equal(t, `gofi: invalid example "five" on field v; it must be a JSON object`, registrationPanic(specKindSpecs(), &schema{}))
+	})
+
+	t.Run("a spec that contains itself", func(t *testing.T) {
+		type named struct {
+			Next *self `json:"next" spec:"self"`
+		}
+		type schema struct {
+			Ok struct {
+				Body struct {
+					V self `json:"v" spec:"self"`
+				}
+			}
+		}
+		const want = `gofi: spec "self" contains itself, which isn't supported`
+		for _, spec := range []CustomSpec{
+			DefineCustomSpec(SpecDefinition[self, named]{SpecID: "self"}),
+			DefineCustomSpec(SpecDefinition[self, struct {
+				Next []self `json:"next" spec:"self"`
+			}]{SpecID: "self"}),
+		} {
+			assert.Equal(t, want, registrationPanic([]CustomSpec{spec}, &schema{}))
+		}
+	})
+
+	t.Run("a spec can be used many times in one schema", func(t *testing.T) {
+		type schema struct {
+			Request struct {
+				Body struct {
+					A specOrder   `json:"a" spec:"spec-order"`
+					B []specOrder `json:"b" spec:"spec-order"`
+					C specMoney   `json:"c" spec:"spec-money"`
+				}
+			}
+		}
+		assert.Empty(t, registrationPanic(specKindSpecs(), &schema{}))
 	})
 }
 

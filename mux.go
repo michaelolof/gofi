@@ -53,11 +53,13 @@ func joinPath(prefix, path string) string {
 type serveMux struct {
 	// compiling holds the named types being compiled, to catch recursive ones.
 	compiling []reflect.Type
-	trees     map[string]*node
-	rOpts     *RouteOptions
-	opts      *muxOptions
-	paths     docsPaths
-	routeMeta metaMap
+	// compilingSpecs holds the IDs of the specs being compiled, for the same reason.
+	compilingSpecs []string
+	trees          map[string]*node
+	rOpts          *RouteOptions
+	opts           *muxOptions
+	paths          docsPaths
+	routeMeta      metaMap
 	// routes lists every registered route, in order. Like paths and
 	// routeMeta, it is shared by a router and the children With, Route and
 	// Group create.

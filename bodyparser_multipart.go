@@ -91,13 +91,15 @@ func (m *MultipartBodyParser) ValidateAndDecodeRequest(r io.ReadCloser, opts Req
 	}
 
 	if bodyStruct := formBodyTarget(opts); bodyStruct.IsValid() {
-		// Capture custom specs for use in parseVal closures
-		customSpecs := opts.Context.CustomSpecs()
 		for key, rule := range opts.SchemaRules.properties {
 			// Check form values first
 			vals, ok := form.Value[key]
 			// If not in values, check files
 			files, fileOk := form.File[key]
+
+			if err := rejectFormSpec(form.Value, key, key, rule); err != nil {
+				return err
+			}
 
 			// Check for nested fields
 			hasNested := false
@@ -173,26 +175,24 @@ func (m *MultipartBodyParser) ValidateAndDecodeRequest(r io.ReadCloser, opts Req
 				if r.format == utils.TimeObjectFormat {
 					return time.Parse(r.pattern, v)
 				}
-				// Check custom spec first
-				if spec, ok := customSpecs.Find(string(r.format)); ok {
-					return decodeSpecValue(spec, v)
+				if r.spec != nil {
+					return r.decodeSpecText(v)
 				}
 				return utils.PrimitiveFromStr(r.kind, v)
 			}
 
 			// A spec field is one value, whatever its kind; it is bound as a scalar below.
-			_, isSpecField := customSpecs.Find(string(rule.format))
-			if (rule.kind == reflect.Slice || rule.kind == reflect.Array) && !isSpecField {
+			if (rule.kind == reflect.Slice || rule.kind == reflect.Array) && rule.spec == nil {
 				elemRule := rule.item
 				if elemRule == nil {
 					elemRule = &RuleDef{kind: fieldVal.Type().Elem().Kind()}
 				}
 
-				if elemRule.kind == reflect.Struct && elemRule.format != utils.TimeObjectFormat {
+				if elemRule.kind == reflect.Struct && elemRule.format != utils.TimeObjectFormat && elemRule.spec == nil {
 					// Files under key.* were refused above, so the text values
 					// hold every item.
 					if err := bindFormStructList(form.Value, fieldVal, key, key, rule, func(fields []formField, item reflect.Value, name string) error {
-						return m.bindStruct(formSubForm(fields), item, elemRule, customSpecs, name)
+						return m.bindStruct(formSubForm(fields), item, elemRule, name)
 					}); err != nil {
 						return err
 					}
@@ -231,9 +231,9 @@ func (m *MultipartBodyParser) ValidateAndDecodeRequest(r io.ReadCloser, opts Req
 					return newErrReport(RequestErr, schemaBody, key, "typeMismatch", err)
 				}
 
-			} else if rule.kind == reflect.Struct || isSpecField {
-				// If this struct-like field has a custom spec format, treat it as a scalar
-				if _, isCustom := customSpecs.Find(string(rule.format)); isCustom || rule.format == utils.TimeObjectFormat {
+			} else if rule.kind == reflect.Struct || rule.spec != nil {
+				// A spec value and a time are read as one text value.
+				if rule.spec != nil || rule.format == utils.TimeObjectFormat {
 					if len(vals) > 0 {
 						val, err := parseVal(vals[0], rule)
 						if err != nil {
@@ -260,7 +260,7 @@ func (m *MultipartBodyParser) ValidateAndDecodeRequest(r io.ReadCloser, opts Req
 						subForm[strings.TrimPrefix(k, prefix)] = v
 					}
 				}
-				if err := m.bindStruct(subForm, fieldVal, rule, customSpecs, key); err != nil {
+				if err := m.bindStruct(subForm, fieldVal, rule, key); err != nil {
 					return err
 				}
 			} else {
@@ -295,13 +295,16 @@ func (m *MultipartBodyParser) bindValue(field reflect.Value, val any) error {
 
 // bindStruct binds the nested fields under path. Errors and validation mirror
 // the top level, reported against the full dotted field name.
-func (m *MultipartBodyParser) bindStruct(form map[string][]string, dest reflect.Value, rules *RuleDef, customSpecs CustomSpecs, path string) error {
+func (m *MultipartBodyParser) bindStruct(form map[string][]string, dest reflect.Value, rules *RuleDef, path string) error {
 	if dest.Kind() == reflect.Pointer {
 		dest = dest.Elem()
 	}
 	for key, rule := range rules.properties {
 		name := path + "." + key
 		vals, ok := form[key]
+		if err := rejectFormSpec(form, key, name, rule); err != nil {
+			return err
+		}
 		// A missing field is checked for presence exactly as at the top level;
 		// lists and structs are missing only when no key.* field was sent.
 		if !ok && !((rule.kind == reflect.Slice || rule.kind == reflect.Array || rule.kind == reflect.Struct) && formHasPrefix(form, key+".")) {
@@ -323,9 +326,8 @@ func (m *MultipartBodyParser) bindStruct(form map[string][]string, dest reflect.
 			if r.format == utils.TimeObjectFormat {
 				return time.Parse(r.pattern, v)
 			}
-			// Check custom spec first
-			if spec, ok := customSpecs.Find(string(r.format)); ok {
-				return decodeSpecValue(spec, v)
+			if r.spec != nil {
+				return r.decodeSpecText(v)
 			}
 			return utils.PrimitiveFromStr(r.kind, v)
 		}
@@ -337,7 +339,7 @@ func (m *MultipartBodyParser) bindStruct(form map[string][]string, dest reflect.
 				return newErrReport(RequestErr, schemaBody, name, "typeCast", err)
 			}
 			validate := runValidation
-			if _, isSpec := customSpecs.Find(string(r.format)); isSpec {
+			if r.spec != nil {
 				validate = runSpecValidation
 			}
 			if err := validate(val, RequestErr, schemaBody, name, r.rules); err != nil {
@@ -350,15 +352,14 @@ func (m *MultipartBodyParser) bindStruct(form map[string][]string, dest reflect.
 		}
 
 		// A spec field is one value, whatever its kind; it is bound as a scalar below.
-		_, isSpecField := customSpecs.Find(string(rule.format))
-		if (rule.kind == reflect.Slice || rule.kind == reflect.Array) && !isSpecField {
+		if (rule.kind == reflect.Slice || rule.kind == reflect.Array) && rule.spec == nil {
 			elemRule := rule.item
 			if elemRule == nil {
 				elemRule = &RuleDef{kind: fieldVal.Type().Elem().Kind()}
 			}
-			if elemRule.kind == reflect.Struct && elemRule.format != utils.TimeObjectFormat {
+			if elemRule.kind == reflect.Struct && elemRule.format != utils.TimeObjectFormat && elemRule.spec == nil {
 				if err := bindFormStructList(form, fieldVal, key, name, rule, func(fields []formField, item reflect.Value, name string) error {
-					return m.bindStruct(formSubForm(fields), item, elemRule, customSpecs, name)
+					return m.bindStruct(formSubForm(fields), item, elemRule, name)
 				}); err != nil {
 					return err
 				}
@@ -386,9 +387,9 @@ func (m *MultipartBodyParser) bindStruct(form map[string][]string, dest reflect.
 					return newErrReport(RequestErr, schemaBody, name, "typeMismatch", err)
 				}
 			}
-		} else if rule.kind == reflect.Struct || isSpecField {
-			// If this struct-like field has a custom spec format, treat it as a scalar
-			if _, isCustom := customSpecs.Find(string(rule.format)); isCustom || rule.format == utils.TimeObjectFormat {
+		} else if rule.kind == reflect.Struct || rule.spec != nil {
+			// A spec value and a time are read as one text value.
+			if rule.spec != nil || rule.format == utils.TimeObjectFormat {
 				if len(vals) > 0 {
 					if err := bindScalar(fieldVal, vals[0], rule, name); err != nil {
 						return err
@@ -406,7 +407,7 @@ func (m *MultipartBodyParser) bindStruct(form map[string][]string, dest reflect.
 					subForm[strings.TrimPrefix(k, prefix)] = v
 				}
 			}
-			if err := m.bindStruct(subForm, fieldVal, rule, customSpecs, name); err != nil {
+			if err := m.bindStruct(subForm, fieldVal, rule, name); err != nil {
 				return err
 			}
 		} else {

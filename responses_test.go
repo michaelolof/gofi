@@ -4,6 +4,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
 	"slices"
 	"strings"
@@ -425,6 +426,119 @@ func TestCustomSpecResponse_PointerField(t *testing.T) {
 	})
 }
 
+func TestCustomSpecResponse_ObjectsListsAndItems(t *testing.T) {
+	type schema struct {
+		Ok struct {
+			Body struct {
+				Money  specMoney            `json:"money" spec:"spec-money"`
+				Ptr    *specMoney           `json:"ptr" spec:"spec-money"`
+				Omit   *specMoney           `json:"omit,omitempty" spec:"spec-money"`
+				Point  specPoint            `json:"point" spec:"spec-point"`
+				Order  specOrder            `json:"order" spec:"spec-order"`
+				IDs    []specID             `json:"ids" spec:"spec-id"`
+				PIDs   []*specID            `json:"pids" spec:"spec-id"`
+				Array  [1]specID            `json:"array" spec:"spec-id"`
+				Map    map[string]specID    `json:"map" spec:"spec-id"`
+				Nested [][]specName         `json:"nested" spec:"spec-name"`
+				Moneys []specMoney          `json:"moneys" spec:"spec-money"`
+				MMoney map[string]specMoney `json:"mmoney" spec:"spec-money"`
+			}
+		}
+	}
+	money := specMoney{5, "NGN"}
+	resp, err := sendSpecResponse(t, func(s *schema) any {
+		b := &s.Ok.Body
+		b.Money, b.Ptr, b.Point = money, &money, specPoint{1, 2.5}
+		b.Order = specOrder{wantSpecID, money, []specID{wantSpecID}}
+		b.IDs, b.PIDs, b.Array = []specID{wantSpecID}, []*specID{&wantSpecID, nil}, [1]specID{wantSpecID}
+		b.Map, b.Nested = map[string]specID{"a": wantSpecID}, [][]specName{{"x"}, nil}
+		b.Moneys, b.MMoney = []specMoney{money}, map[string]specMoney{"fee": money}
+		return s.Ok
+	})
+	require.NoError(t, err)
+	const m, id = `{"amount":5,"currency":"NGN"}`, `"` + specIDHex + `"`
+	assert.Equal(t, `{"money":`+m+`,"ptr":`+m+`,"point":[1,2.5],"order":{"id":`+id+`,"total":`+m+`,"tags":[`+id+`]},`+
+		`"ids":[`+id+`],"pids":[`+id+`,null],"array":[`+id+`],"map":{"a":`+id+`},"nested":[["x"],[]],"moneys":[`+m+`],"mmoney":{"fee":`+m+`}}`,
+		strings.TrimSpace(string(resp.Body)))
+
+	t.Run("empty lists, maps and pointers", func(t *testing.T) {
+		type empty struct {
+			Ok struct {
+				Body struct {
+					IDs    []specID          `json:"ids" spec:"spec-id"`
+					Map    map[string]specID `json:"map" spec:"spec-id"`
+					Ptr    *specMoney        `json:"ptr" spec:"spec-money"`
+					Points []specPoint       `json:"points" spec:"spec-point"`
+				}
+			}
+		}
+		resp, err := sendSpecResponse(t, func(s *empty) any { return s.Ok })
+		require.NoError(t, err)
+		assert.Equal(t, `{"ids":[],"map":{},"ptr":null,"points":[]}`, strings.TrimSpace(string(resp.Body)))
+	})
+
+	t.Run("the JSON form's rules are checked", func(t *testing.T) {
+		type list struct {
+			Ok struct {
+				Body struct {
+					V []specMoney `json:"v" spec:"spec-money"`
+				}
+			}
+		}
+		var sendErr error
+		m := NewRouter()
+		m.RegisterSpec(specKindSpecs()...)
+		m.Get("/t", RouteOptions{Schema: &list{}, Handler: func(c Context) error {
+			var s list
+			s.Ok.Body.V = []specMoney{money, {5, "XYZ"}}
+			sendErr = c.Send(200, s.Ok)
+			return sendErr
+		}})
+		resp, _ := m.Test(TestOptions{Method: "GET", Path: "/t"})
+		assert.Equal(t, 500, resp.StatusCode)
+		require.Error(t, sendErr)
+		assert.Contains(t, sendErr.Error(), "value XYZ not in allowed options at response Body(v.1.currency)")
+	})
+
+	t.Run("whole body", func(t *testing.T) {
+		type one struct {
+			Ok struct {
+				Body specMoney `spec:"spec-money"`
+			}
+		}
+		resp, err := sendSpecResponse(t, func(s *one) any { s.Ok.Body = money; return s.Ok })
+		require.NoError(t, err)
+		assert.Equal(t, m, strings.TrimSpace(string(resp.Body)))
+
+		// Another response type can't be written through the spec.
+		type other struct {
+			Body string
+		}
+		resp, _ = sendSpecResponse(t, func(s *one) any { return other{"x"} })
+		assert.Equal(t, 500, resp.StatusCode)
+	})
+
+	t.Run("a spec without Encode or Decode is a server fault", func(t *testing.T) {
+		type empty struct {
+			Request struct {
+				Body struct {
+					V specName `json:"v" spec:"none"`
+				}
+			}
+			Ok struct {
+				Body struct {
+					V specName `json:"v" spec:"none"`
+				}
+			}
+		}
+		m := NewRouter()
+		m.RegisterSpec(DefineCustomSpec(SpecDefinition[specName, string]{SpecID: "none"}))
+		m.Get("/t", RouteOptions{Schema: &empty{}, Handler: func(c Context) error { return c.Send(200, empty{}.Ok) }})
+		resp, _ := m.Test(TestOptions{Method: "GET", Path: "/t"})
+		assert.Equal(t, 500, resp.StatusCode)
+	})
+}
+
 func TestCustomSpecResponse_Default(t *testing.T) {
 	type schema struct {
 		Ok struct {
@@ -768,51 +882,63 @@ func TestPointerTimesUseTheirPattern(t *testing.T) {
 	}{Day: &at, Plain: &at}))
 }
 
-func TestGF21_NumberSpecsAreNotQuoted(t *testing.T) {
-	send := func(t *testing.T, specType string, val any) (int, string) {
-		t.Helper()
-		type S struct {
-			Ok struct {
-				Body struct {
-					V any `json:"v" spec:"s"`
-				}
+// sendSpecAs sends val through a spec whose JSON form is W.
+func sendSpecAs[W any](t *testing.T, val W) (int, string) {
+	t.Helper()
+	type S struct {
+		Ok struct {
+			Body struct {
+				V specName `json:"v" spec:"s"`
 			}
 		}
-		r := NewRouter()
-		r.RegisterSpec(DefineCustomSpec(SpecDefinition{SpecID: "s", Type: specType,
-			Encode: func(v any) (string, error) { return fmt.Sprint(v), nil },
-			Decode: func(v any) (any, error) { return v, nil }}))
-		r.Get("/x", DefineHandler(RouteOptions{Info: frInfo, Schema: &S{}, Handler: func(c Context) error {
-			var s S
-			s.Ok.Body.V = val
-			return c.Send(200, s.Ok)
-		}}))
-		resp, err := r.Test(TestOptions{Method: "GET", Path: "/x"})
-		require.NoError(t, err)
-		return resp.Code(), strings.TrimSpace(string(resp.Body))
 	}
-	for _, c := range []struct {
-		specType string
-		val      any
-		want     string
-	}{
-		{"integer", 7, `{"v":7}`},
-		{"number", 12.5, `{"v":12.5}`},
-		{"boolean", true, `{"v":true}`},
-		{"string", 7, `{"v":"7"}`},
+	r := NewRouter()
+	r.RegisterSpec(DefineCustomSpec(SpecDefinition[specName, W]{SpecID: "s",
+		Encode: func(specName) (W, error) { return val, nil },
+		Decode: func(W) (specName, error) { return "", nil }}))
+	r.Get("/x", DefineHandler(RouteOptions{Info: frInfo, Schema: &S{}, Handler: func(c Context) error {
+		return c.Send(200, S{}.Ok)
+	}}))
+	resp, err := r.Test(TestOptions{Method: "GET", Path: "/x"})
+	require.NoError(t, err)
+	return resp.Code(), strings.TrimSpace(string(resp.Body))
+}
+
+func TestGF21_NumberSpecsAreNotQuoted(t *testing.T) {
+	at := time.Date(2026, 12, 4, 10, 0, 0, 0, time.UTC)
+	for want, send := range map[string]func() (int, string){
+		`{"v":7}`:                      func() (int, string) { return sendSpecAs(t, 7) },
+		`{"v":12.5}`:                   func() (int, string) { return sendSpecAs(t, 12.5) },
+		`{"v":true}`:                   func() (int, string) { return sendSpecAs(t, true) },
+		`{"v":"7"}`:                    func() (int, string) { return sendSpecAs(t, "7") },
+		`{"v":12.50}`:                  func() (int, string) { return sendSpecAs(t, json.Number("12.50")) },
+		`{"v":"2026-12-04T10:00:00Z"}`: func() (int, string) { return sendSpecAs(t, at) },
+		`{"v":"SGk="}`:                 func() (int, string) { return sendSpecAs(t, []byte("Hi")) },
+		`{"v":[1,2]}`:                  func() (int, string) { return sendSpecAs(t, []int{1, 2}) },
+		`{"v":[]}`:                     func() (int, string) { return sendSpecAs(t, []int(nil)) },
+		`{"v":{"a":1}}`:                func() (int, string) { return sendSpecAs(t, map[string]int{"a": 1}) },
+		`{"v":{}}`:                     func() (int, string) { return sendSpecAs(t, map[string]int(nil)) },
+		`{"v":null}`:                   func() (int, string) { return sendSpecAs[*string](t, nil) },
+		`{"v":[1,"x"]}`:                func() (int, string) { return sendSpecAs[any](t, []any{1, "x"}) },
+		`{"v":{"amount":5,"currency":"NGN"}}`: func() (int, string) {
+			return sendSpecAs(t, specMoneyJSON{5, "NGN"})
+		},
 	} {
-		code, got := send(t, c.specType, c.val)
-		frEqual(t, "200 "+c.want, fmt.Sprint(code, " ", got))
+		code, got := send()
+		frEqual(t, "200 "+want, fmt.Sprint(code, " ", got))
 	}
-	// A value that doesn't match the documented type is the server's bug.
-	for _, c := range []struct {
-		specType string
-		val      any
-	}{{"integer", "abc"}, {"number", "NaN"}, {"boolean", "yes"},
-		// Whitespace before an object or array makes valid JSON, not a number.
-		{"number", ` {"admin":true}`}, {"integer", "\n[1]"}, {"number", "1 "}} {
-		code, _ := send(t, c.specType, c.val)
-		frEqual(t, 500, code)
+	// A value that can't be written as its JSON form, or breaks its rules, is the
+	// server's bug.
+	for name, send := range map[string]func() (int, string){
+		"not a number":  func() (int, string) { return sendSpecAs(t, math.NaN()) },
+		"an object":     func() (int, string) { return sendSpecAs(t, json.Number(` {"admin":true}`)) },
+		"an array":      func() (int, string) { return sendSpecAs(t, json.Number("\n[1]")) },
+		"trailing text": func() (int, string) { return sendSpecAs(t, json.Number("1 ")) },
+		"invalid JSON":  func() (int, string) { return sendSpecAs(t, json.RawMessage(`{`)) },
+		"broken rule":   func() (int, string) { return sendSpecAs(t, specMoneyJSON{5, "XYZ"}) },
+	} {
+		code, _ := send()
+		frEqual(t, name+" 500", fmt.Sprint(name, " ", code))
 	}
 
 	type Num struct {

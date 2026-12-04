@@ -3,6 +3,7 @@ package gofi
 import (
 	"fmt"
 	"reflect"
+	"strconv"
 	"strings"
 	"time"
 
@@ -59,8 +60,7 @@ func (o *muxOptions) customValidatorsOrNil() rules.ContextValidators {
 }
 
 // plainValues returns r for a custom spec field, whose Decode can return a named
-// type whatever the field's own type is. A custom rule keeps the value as it is,
-// so it can assert on its own type.
+// type. A custom rule keeps the value as it is, so it can assert on its own type.
 func (r ruleOpts) plainValues() ruleOpts {
 	if validators.NeedsPlainValues(r.rule) {
 		r.dator = validators.PlainValues(r.dator)
@@ -141,19 +141,16 @@ type RuleDef struct {
 	omitZero     bool // json:",omitzero"
 	skipJSON     bool // json:"-"
 
-	// specKind is the kind a custom spec field is read as: a pointer counts as
-	// the kind it points to. It is reflect.Invalid on any other field.
-	specKind reflect.Kind
-	// specDefault is a custom spec field's default tag, decoded at registration.
-	specDefault any
+	// spec is the custom spec that reads and writes the value, or nil.
+	spec *fieldSpec
 }
 
 // defaultValue returns r's default as a value of type t, or an invalid Value if
 // it has none that fits.
 func (r *RuleDef) defaultValue(t reflect.Type) reflect.Value {
 	def := r.defVal
-	if r.specDefault != nil {
-		def = r.specDefault
+	if r.spec != nil && r.spec.defVal != nil {
+		def = r.spec.defVal
 	}
 	if def == nil {
 		return reflect.Value{}
@@ -289,6 +286,18 @@ func (r *RuleDef) ruleOptions(rule string) []string {
 	for _, l := range r.rules {
 		if l.rule == rule {
 			return l.args
+		}
+	}
+	return nil
+}
+
+// bound returns the first number given to one of the named rules.
+func (r *RuleDef) bound(names ...string) *float64 {
+	for _, name := range names {
+		for _, opt := range r.ruleOptions(name) {
+			if v, err := strconv.ParseFloat(opt, 64); err == nil {
+				return &v
+			}
 		}
 	}
 	return nil

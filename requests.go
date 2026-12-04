@@ -7,7 +7,6 @@ import (
 	"io"
 	"net/http"
 	"reflect"
-	"runtime"
 	"strings"
 	"time"
 
@@ -388,6 +387,12 @@ func stripValidationRules(rule *RuleDef) *RuleDef {
 	clone.max = nil
 	clone.rules = nil
 
+	if rule.spec != nil {
+		spec := *rule.spec
+		spec.wire = stripValidationRules(spec.wire)
+		clone.spec = &spec
+	}
+
 	if rule.item != nil {
 		clone.item = stripValidationRules(rule.item)
 	}
@@ -426,13 +431,13 @@ func doValidateStrAndBind(c *context, field schemaField, qv string, def *RuleDef
 
 	var val any
 	var err error
-	if spec, ok := c.serverOpts.customSpecs.Find(string(def.format)); ok {
+	if def.spec != nil {
 		if qv == "" {
 			if rule, err := checkPresence(def.rules); err != nil {
 				return newErrReport(RequestErr, field, def.field, rule, err)
 			}
 		}
-		val, err = decodeSpecValue(spec, qv)
+		val, err = def.decodeSpecText(qv)
 		if err != nil {
 			return newErrReport(RequestErr, field, def.field, "typeCast", err)
 		}
@@ -473,9 +478,9 @@ func doValidateStrAndBind(c *context, field schemaField, qv string, def *RuleDef
 	return nil
 }
 
-// paramBindError means a parsed param can't be stored in its field: the field's
-// type and its spec's Decode disagree. The client can't fix that, so it is not a
-// validation error: it reaches the client as a 500 with its text hidden.
+// paramBindError means a parsed param can't be stored in its field. The client
+// can't fix that, so it is not a validation error: it reaches the client as a 500
+// with its text hidden.
 type paramBindError struct {
 	field schemaField
 	name  string
@@ -490,31 +495,12 @@ func (e *paramBindError) Unwrap() error {
 	return e.err
 }
 
-// decodeSpecValue runs spec.Decode. A client chooses what it sends, so a type
-// assertion that fails on the input is a rejected value, not a server fault. Any
-// other panic, including an assertion on something else, is left to surface as
-// one. TypeAssertionError has no exported fields, so its text is how the two are
-// told apart; a failed assertion on another value of the input's type still
-// counts as the client's.
-func decodeSpecValue(spec CustomSpec, val any) (decoded any, err error) {
-	defer func() {
-		if r := recover(); r != nil {
-			te, ok := r.(*runtime.TypeAssertionError)
-			if !ok || !strings.Contains(te.Error(), fmt.Sprintf(" is %T, ", val)) {
-				panic(r)
-			}
-			err = fmt.Errorf("unexpected value of type %T", val)
-		}
-	}()
-	return spec.Decode(val)
-}
-
 // setParamField stores val, a parsed parameter value, in field. A pointer field
 // gets a newly allocated value. A conversion that would change the value is
 // refused, as it is for JSON bodies.
 func setParamField(field reflect.Value, val any) error {
 	rv := reflect.ValueOf(val)
-	// A custom spec may return the field's own type, pointer included.
+	// A custom spec's value is of the field's own type, or the type it points to.
 	if rv.Type().AssignableTo(field.Type()) {
 		field.Set(rv)
 		return nil

@@ -2,7 +2,6 @@ package gofi
 
 import (
 	"encoding/json"
-	"errors"
 	"log"
 	"reflect"
 	"strconv"
@@ -26,7 +25,7 @@ func TestOpenAPISpecsMethod(t *testing.T) {
 	}
 
 	r := newRouter()
-	r.RegisterSpec(&vendorSpec{})
+	r.RegisterSpec(UseSpec(vendorSpec{}))
 	cs := r.compileSchema(&testSchema{}, Info{})
 
 	assert.Equal(t, cs.specs.responsesSchema["Ok"].Properties["primitive"].Type, "string", "primitive type is correctly set")
@@ -64,7 +63,7 @@ func TestCompilerHooksOpenAPISpecs(t *testing.T) {
 	}
 
 	r := newRouter()
-	r.RegisterSpec(&vendorSpec{})
+	r.RegisterSpec(UseSpec(vendorSpec{}))
 	cs := r.compileSchema(&testSchema{}, Info{})
 
 	assert.Equal(t, cs.specs.responsesSchema["Ok"].Properties["primitive"].Type, "string", "primitive type is correctly set")
@@ -99,7 +98,7 @@ func TestCompilerHooksBindedRequest(t *testing.T) {
 	}
 
 	r := newRouter()
-	r.RegisterSpec(&vendorSpec{})
+	r.RegisterSpec(UseSpec(vendorSpec{}))
 	r.Inject(InjectOptions{
 		Path:   "/test/:primitive/:custom",
 		Method: "GET",
@@ -138,7 +137,7 @@ func TestCompilerHooksBindedResponse(t *testing.T) {
 	}
 
 	r := newRouter()
-	r.RegisterSpec(&vendorSpec{})
+	r.RegisterSpec(UseSpec(vendorSpec{}))
 	resp, err := r.Inject(InjectOptions{
 		Path:    "/test/:primitive/:custom",
 		Method:  "GET",
@@ -170,7 +169,7 @@ func TestCustomSpecMustBeRegisteredBeforeRoutes(t *testing.T) {
 
 	t.Run("spec registered first", func(t *testing.T) {
 		m := NewRouter()
-		m.RegisterSpec(&vendorSpec{})
+		m.RegisterSpec(UseSpec(vendorSpec{}))
 		assert.NotPanics(t, func() { m.Post("/x", route) })
 	})
 
@@ -194,7 +193,9 @@ func TestDynamicStructTags(t *testing.T) {
 	}
 
 	r := newRouter()
-	r.RegisterSpec(&vendorSpec{id: "dynamic"})
+	r.RegisterSpec(DefineCustomSpec(SpecDefinition[dynamicTagType, string]{SpecID: "dynamic",
+		Encode: func(dynamicTagType) (string, error) { return "", nil },
+		Decode: func(string) (dynamicTagType, error) { return dynamicTagType{}, nil }}))
 	cs := r.compileSchema(&testSchema{}, Info{})
 
 	assert.Equal(t, cs.specs.responsesSchema["Ok"].Properties["primitive"].Enum, []any{"june", "july", "august"})
@@ -225,38 +226,15 @@ func (s *vendorType) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-type vendorSpec struct{ id string }
+type vendorSpec struct{}
 
-func (v *vendorSpec) SpecID() string {
-	if v.id != "" {
-		return v.id
-	}
-	return "custom"
-}
+func (vendorSpec) SpecID() string { return "custom" }
 
-func (v *vendorSpec) Type() string {
-	return "string"
-}
+func (vendorSpec) Format() string { return "string" }
 
-func (v *vendorSpec) Format() string {
-	return "string"
-}
+func (vendorSpec) Decode(val string) (vendorType, error) { return vendorType{val: val}, nil }
 
-func (v *vendorSpec) Decode(val any) (any, error) {
-	if v, ok := val.(string); ok {
-		return vendorType{val: v}, nil
-	} else {
-		return nil, errors.New("unable to decode vendor")
-	}
-}
-
-func (v *vendorSpec) Encode(val any) (string, error) {
-	if v, ok := val.(vendorType); ok {
-		return v.val, nil
-	} else {
-		return "", errors.New("unable to encode vendor")
-	}
-}
+func (vendorSpec) Encode(val vendorType) (string, error) { return val.val, nil }
 
 type dynamicTagType struct{}
 

@@ -573,7 +573,7 @@ Labels map[string]string `json:"labels" validate:"required" example:"{\"k\":\"v\
 
 An `example` on a `[]byte` (a base64 string), a `json.RawMessage`, or a type with its own
 `MarshalJSON` or `UnmarshalJSON` isn't read. On a field with a `spec`, the example is written in the
-type the spec documents.
+type of the spec's JSON form.
 
 ### Documenting authentication
 
@@ -1136,86 +1136,162 @@ func (r *InjectResponse) Cookies() []*http.Cookie     // Parse all Set-Cookie he
 ```
 
 ## Custom Types/Specs
-Gofi schema supports the basic GoLang types for encoding and decoding (e.g struct, array, int, string etc.) as well as `time.Time` and `http.Cookie`
-To support aditional types in your Gofi Schema (e.g google's `uuid.UUID`), you can define them as custom `specs` and register them like below
+Gofi reads and writes the basic Go types, such as structs, slices, ints and strings, as well as
+`time.Time` and `http.Cookie`. A custom spec teaches it another type, such as a vendor's `uuid.UUID` or
+your own `Money`.
 
 ### Custom Specs (Vendor Types)
-You can define custom encoding/decoding behavior for specific types, useful for vendor types or custom scalars.
+A spec names two types:
 
-1. Implement `CustomSpec` or use `DefineCustomSpec`.
-2. Register it with the router.
+- **`T`** is the type your handlers use.
+- **`W`** is its JSON form: what clients send and receive.
+
+Your code only converts between the two. Gofi reads, validates, writes and documents `W` as it does any
+field of that type.
 
 ```go
-type MyCustomID string
+type CustomerID [16]byte
 
-// Define the spec
-var customIDSpec = gofi.DefineCustomSpec(gofi.SpecDefinition{
-    SpecID: "custom-id",
-    Type:   "string",
-    Format: "uuid", // OpenAPI format
-    Encode: func(val any) (string, error) {
-        return string(val.(MyCustomID)), nil
+var customerIDSpec = gofi.DefineCustomSpec(gofi.SpecDefinition[CustomerID, string]{
+    SpecID: "customer-id",
+    Format: "uuid", // OpenAPI format (optional)
+    Encode: func(id CustomerID) (string, error) {
+        return hex.EncodeToString(id[:]), nil
     },
-    Decode: func(val any) (any, error) {
-        s, ok := val.(string)
-        if !ok {
-            return nil, errors.New("custom-id must be a string")
+    Decode: func(text string) (CustomerID, error) {
+        b, err := hex.DecodeString(text)
+        if err != nil || len(b) != 16 {
+            return CustomerID{}, errors.New("customer ID must be 32 hex digits")
         }
-        return MyCustomID(s), nil
+        return CustomerID(b), nil
     },
 })
 
-// Register
-r.RegisterSpec(customIDSpec)
+// Register the spec before the routes that use it.
+r.RegisterSpec(customerIDSpec)
 
-// Use in schema
+// Name it in a field's spec tag.
 type Schema struct {
     Request struct {
-        Body struct {
-            ID MyCustomID `json:"id" spec:"custom-id"` // You need to add the spec struct tag to notify gofi that this is a custom spec
+        Path struct {
+            ID CustomerID `json:"id" spec:"customer-id"`
         }
     }
 }
 ```
 
-A spec field can have any Go type: a struct, a string, a `[16]byte` ID, a slice, a map,
-or a pointer to any of these. A pointer field counts as the type it points to.
+`W` can also be an object or a list. Rules inside it run before `Decode`, and errors name the field:
+`{"price":{"amount":0,"currency":"NGN"}}` is a 400 at `Body(price.amount)`.
 
-| Where the value comes from | `Decode` receives |
+```go
+type Money struct {
+    minor    int64
+    currency string
+}
+
+type MoneyJSON struct {
+    Amount   int64  `json:"amount" validate:"required,min=1"`
+    Currency string `json:"currency" validate:"required,oneof=NGN USD"`
+}
+
+var moneySpec = gofi.DefineCustomSpec(gofi.SpecDefinition[Money, MoneyJSON]{
+    SpecID: "money",
+    Encode: func(m Money) (MoneyJSON, error) { return MoneyJSON{m.minor, m.currency}, nil },
+    Decode: func(in MoneyJSON) (Money, error) { return Money{in.Amount, in.Currency}, nil },
+})
+```
+
+A type with methods works too. Implement `gofi.Spec[T, W]` and pass it to `UseSpec`:
+
+```go
+type pointSpec struct{}
+
+func (pointSpec) SpecID() string { return "point" }
+func (pointSpec) Format() string { return "" }
+
+func (pointSpec) Encode(p Point) ([]float64, error) { return []float64{p.lat, p.lng}, nil }
+
+func (pointSpec) Decode(in []float64) (Point, error) {
+    if len(in) != 2 {
+        return Point{}, errors.New("a point is [lat, lng]")
+    }
+    return Point{in[0], in[1]}, nil
+}
+
+r.RegisterSpec(gofi.UseSpec(pointSpec{}))
+```
+
+#### What `W` can be
+
+| `W` | JSON |
 |---|---|
-| Path, query, header, form or multipart field | `string` |
-| JSON body, string field | `string`. Any other JSON type is a 400, and `Decode` doesn't run |
-| JSON body, number or bool field | that kind, for example `int64`, so large integers stay exact. If the value doesn't fit, the value as sent, as in the next row, so a spec can take an amount sent as text |
-| JSON body, any other field | the value as sent: `string`, `float64` or `bool` for a scalar, the raw JSON bytes for an object or array |
+| `string`, a number type, `bool`, or a named type of one | a string, number or bool. Integers are exact |
+| `time.Time` | a string in RFC 3339, or in the field's `pattern` layout |
+| a struct | an object |
+| a slice or array | a list |
+| a map with string keys | an object |
+| `[]byte` | a base64 string |
+| `json.Number` | a number, with every digit kept |
+| `json.RawMessage` or `any` | any JSON. Use it for a value that comes in more than one form |
 
-Integers above 2^53 in a struct, array, slice or map field reach `Decode` as a `float64` and lose
-precision, so a spec on one of those that needs exact large numbers should take them as strings.
+`W` can use other specs in its own fields, but a spec can't contain itself. A fixed array such as
+`[2]int` isn't checked for length, so use a slice and check it in `Decode`.
 
-A client chooses what it sends, so check the type in `Decode`, as the example does, and return
-your own error. An unchecked `val.(string)` that fails on the input is also a 400, with a generic
-message. Any other panic in `Decode`, including a failed assertion on anything but the input, is a
-500 and is logged. `Decode`'s error text is sent to the client, so keep internal detail out of it.
+#### Where a spec works
 
-`Decode` returns a value of the field's type, or of the type a pointer field points to. Rules such
-as `min` and `email` check that value, and treat a named type like `type Status string` as its plain
-type. To say there is no value, return `nil, nil`: the field stays unset, and only `required` and
-`present` can reject it. If `Decode` returns a type that can't be stored in a path, query or header
-field without changing the value, the request fails with a 500, because the client can't fix it.
+The tag goes on a field of type `T`, or on one that holds `T`. Gofi finds `T` in the field's type, so a
+list or map needs nothing extra:
 
-`Encode` receives the field's value, or the value a pointer field points to, so one spec works on
-`T` and `*T`. A nil pointer is written as `null` without calling `Encode`, or left out with
-`omitempty`. A spec with `Type` `integer`, `number` or `boolean` returns the value as that text, and
-Gofi writes it unquoted, so `{"v":7}` reads back the same way. Text that isn't that type is a 500.
+```go
+ID     CustomerID            `json:"id" spec:"customer-id"`
+Parent *CustomerID           `json:"parent" spec:"customer-id"`
+IDs    []CustomerID          `json:"ids" spec:"customer-id"`
+ByRole map[string]CustomerID `json:"by_role" spec:"customer-id"`
+Prices []Money               `json:"prices" spec:"money"`
+```
 
-`default` and `example` tags work on every spec field. A default reaches `Decode` as text from a
-param, and as a client's value would from a body, and one that doesn't decode panics when the route
-is registered. An example appears in OpenAPI in the type the spec documents.
+| Location | `W` is a string, number, bool or time | Any other `W` |
+|---|---|---|
+| JSON body, request and response | yes | yes |
+| Path, query, header, response header | yes | panics when the route is registered |
+| Form and multipart body | yes, and a list by repeating the key | 400 |
+| List in a path, query or header | panics when the route is registered | panics |
+| Cookie | panics when the route is registered | panics |
 
-Register every spec with `RegisterSpec` before the routes that use it. A `spec` tag that
-names an unregistered spec panics when the route is registered, and so does a `spec` tag on a
-cookie field.
+A `spec` tag on a field that doesn't hold `T` panics when the route is registered, as does one that
+names an unregistered spec.
 
+WebSocket messages are read by `encoding/json`, which doesn't use specs.
 
+#### What `Decode` and `Encode` can rely on
+
+- **`Decode` gets a valid `W`.** A value of another JSON type is a 400, and `Decode` doesn't run. When
+  `W` is an interface such as `any`, the client chooses the type it holds, so check it. A failed type
+  assertion on it is a 400. Any other panic in `Decode` is a 500 and is logged.
+- **`Decode`'s error text is sent to the client**, so keep internal detail out of it.
+- **`Decode` doesn't run for `null` or a missing value.** The field stays unset, and only `required` and
+  `present` can reject it. To say there is no value for something that was sent, make `T` a pointer and
+  return nil.
+- **`null` as a list item or map value is a 400**, unless the item is a pointer, such as `[]*CustomerID`.
+- **Rules on the field check what `Decode` returned**, and treat a named type like
+  `type Status string` as its plain type. Rules on a list or map check the list or map. Rules inside `W`
+  check what the client sent.
+- **`Encode` gets the field's value**, or the value a pointer field points to, so one spec works on `T`
+  and `*T`. A nil pointer is written as `null` without calling `Encode`, or left out with `omitempty`.
+- **The rules inside `W` also check responses.** Breaking one is a 500. So a `T` left at its zero value
+  fails if `W` has a `required` field; use `*T` for a value that is optional.
+
+#### Tags and the OpenAPI document
+
+The document shows `W`, with its fields, rules and items. The field's `description`, `deprecated` and
+`example` tags are added to it. Its `min`, `max` and `oneof` rules are shown only when `W` is a string,
+number, bool or time.
+
+A `default` tag is text, and `Decode` receives it as `W`. One that doesn't decode panics when the route
+is registered. An object or list spec can't have a `default`, but the fields inside its `W` can.
+
+An `example` is shown in the type of `W`. For an object or list it is JSON text, and anything else panics
+when the route is registered.
 
 ## Decoding Requests and Encoding Responses
 
@@ -1246,7 +1322,7 @@ Gofi differs from `encoding/json` here:
 - **The `,string` JSON option panics when the route is registered.** Gofi doesn't support it.
 - **A recursive type panics when the route is registered**, such as
   ``type Node struct { Next *Node `json:"next"` }``. Use `json.RawMessage` or `map[string]any` for the
-  recursive field, or give it a custom spec.
+  recursive field, or give it a custom spec with another JSON form.
 - **A map key must be a string type**, including a named one such as `map[Asset]int`. Any other key
   type panics when the route is registered.
 - **A `null` inside an array of primitives, such as `[]string` or `[]int`, is a 400.** `encoding/json`
@@ -1254,8 +1330,8 @@ Gofi differs from `encoding/json` here:
   it as nil in its position. Other element types, such as a struct or `time.Time`, hold their zero value,
   as in `encoding/json`.
 
-A response header must be text: a primitive type, `time.Time`, a custom spec or a pointer to one of
-these. A nil pointer writes nothing, unless the field has a `default`. Anything else panics when the
+A response header must be text: a primitive type, `time.Time`, a custom spec whose JSON form is one of
+these, or a pointer to one of them. A nil pointer writes nothing, unless the field has a `default`. Anything else panics when the
 route is registered.
 
 A response cookie is a primitive type or an `http.Cookie`, or a pointer to one. A nil `*http.Cookie`

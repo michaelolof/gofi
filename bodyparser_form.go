@@ -63,11 +63,12 @@ func (f *FormBodyParser) ValidateAndDecodeRequest(r io.ReadCloser, opts RequestO
 	}
 
 	if bodyStruct := formBodyTarget(opts); bodyStruct.IsValid() {
-		// Capture custom specs for use in parseVal closures
-		customSpecs := opts.Context.CustomSpecs()
-
 		for key, rule := range opts.SchemaRules.properties {
 			vals, ok := formValues[key]
+
+			if err := rejectFormSpec(formValues, key, key, rule); err != nil {
+				return err
+			}
 
 			// Check if we have nested fields or the exact key
 			hasNested := (rule.kind == reflect.Slice || rule.kind == reflect.Array || rule.kind == reflect.Struct) && formHasPrefix(formValues, key+".")
@@ -92,25 +93,23 @@ func (f *FormBodyParser) ValidateAndDecodeRequest(r io.ReadCloser, opts RequestO
 				if r.format == utils.TimeObjectFormat {
 					return time.Parse(r.pattern, v)
 				}
-				// Check custom spec first
-				if spec, ok := customSpecs.Find(string(r.format)); ok {
-					return decodeSpecValue(spec, v)
+				if r.spec != nil {
+					return r.decodeSpecText(v)
 				}
 				return utils.PrimitiveFromStr(r.kind, v)
 			}
 
 			// A spec field is one value, whatever its kind; it is bound as a scalar below.
-			_, isSpecField := customSpecs.Find(string(rule.format))
-			if (rule.kind == reflect.Slice || rule.kind == reflect.Array) && !isSpecField {
+			if (rule.kind == reflect.Slice || rule.kind == reflect.Array) && rule.spec == nil {
 				elemRule := rule.item
 				if elemRule == nil {
 					elemRule = &RuleDef{kind: fieldVal.Type().Elem().Kind()}
 				}
 
-				if elemRule.kind == reflect.Struct && elemRule.format != utils.TimeObjectFormat {
+				if elemRule.kind == reflect.Struct && elemRule.format != utils.TimeObjectFormat && elemRule.spec == nil {
 					// Struct array (Deep binding)
 					if err := bindFormStructList(formValues, fieldVal, key, key, rule, func(fields []formField, item reflect.Value, name string) error {
-						return f.bindStruct(formSubForm(fields), item, elemRule, customSpecs, name)
+						return f.bindStruct(formSubForm(fields), item, elemRule, name)
 					}); err != nil {
 						return err
 					}
@@ -150,9 +149,9 @@ func (f *FormBodyParser) ValidateAndDecodeRequest(r io.ReadCloser, opts RequestO
 					return newErrReport(RequestErr, schemaBody, key, "typeMismatch", err)
 				}
 
-			} else if rule.kind == reflect.Struct || isSpecField {
-				// If this struct-like field has a custom spec format, treat it as a scalar
-				if _, isCustom := customSpecs.Find(string(rule.format)); isCustom || rule.format == utils.TimeObjectFormat {
+			} else if rule.kind == reflect.Struct || rule.spec != nil {
+				// A spec value and a time are read as one text value.
+				if rule.spec != nil || rule.format == utils.TimeObjectFormat {
 					if len(vals) > 0 {
 						val, err := parseVal(vals[0], rule)
 						if err != nil {
@@ -180,7 +179,7 @@ func (f *FormBodyParser) ValidateAndDecodeRequest(r io.ReadCloser, opts RequestO
 						subForm[strings.TrimPrefix(k, prefix)] = v
 					}
 				}
-				if err := f.bindStruct(subForm, fieldVal, rule, customSpecs, key); err != nil {
+				if err := f.bindStruct(subForm, fieldVal, rule, key); err != nil {
 					return err
 				}
 			} else {
@@ -216,13 +215,16 @@ func (f *FormBodyParser) bindValue(field reflect.Value, val any) error {
 
 // bindStruct binds the nested fields under path. Errors and validation mirror
 // the top level, reported against the full dotted field name.
-func (f *FormBodyParser) bindStruct(form map[string][]string, dest reflect.Value, rules *RuleDef, customSpecs CustomSpecs, path string) error {
+func (f *FormBodyParser) bindStruct(form map[string][]string, dest reflect.Value, rules *RuleDef, path string) error {
 	if dest.Kind() == reflect.Pointer {
 		dest = dest.Elem()
 	}
 	for key, rule := range rules.properties {
 		name := path + "." + key
 		vals, ok := form[key]
+		if err := rejectFormSpec(form, key, name, rule); err != nil {
+			return err
+		}
 		// A missing field is checked for presence exactly as at the top level;
 		// lists and structs are missing only when no key.* field was sent.
 		if !ok && !((rule.kind == reflect.Slice || rule.kind == reflect.Array || rule.kind == reflect.Struct) && formHasPrefix(form, key+".")) {
@@ -244,9 +246,8 @@ func (f *FormBodyParser) bindStruct(form map[string][]string, dest reflect.Value
 			if r.format == utils.TimeObjectFormat {
 				return time.Parse(r.pattern, v)
 			}
-			// Check custom spec first
-			if spec, ok := customSpecs.Find(string(r.format)); ok {
-				return decodeSpecValue(spec, v)
+			if r.spec != nil {
+				return r.decodeSpecText(v)
 			}
 			return utils.PrimitiveFromStr(r.kind, v)
 		}
@@ -258,7 +259,7 @@ func (f *FormBodyParser) bindStruct(form map[string][]string, dest reflect.Value
 				return newErrReport(RequestErr, schemaBody, name, "typeCast", err)
 			}
 			validate := runValidation
-			if _, isSpec := customSpecs.Find(string(r.format)); isSpec {
+			if r.spec != nil {
 				validate = runSpecValidation
 			}
 			if err := validate(val, RequestErr, schemaBody, name, r.rules); err != nil {
@@ -271,16 +272,15 @@ func (f *FormBodyParser) bindStruct(form map[string][]string, dest reflect.Value
 		}
 
 		// A spec field is one value, whatever its kind; it is bound as a scalar below.
-		_, isSpecField := customSpecs.Find(string(rule.format))
-		if (rule.kind == reflect.Slice || rule.kind == reflect.Array) && !isSpecField {
+		if (rule.kind == reflect.Slice || rule.kind == reflect.Array) && rule.spec == nil {
 			elemRule := rule.item
 			if elemRule == nil {
 				elemRule = &RuleDef{kind: fieldVal.Type().Elem().Kind()}
 			}
-			if elemRule.kind == reflect.Struct && elemRule.format != utils.TimeObjectFormat {
+			if elemRule.kind == reflect.Struct && elemRule.format != utils.TimeObjectFormat && elemRule.spec == nil {
 				// Nested struct array
 				if err := bindFormStructList(form, fieldVal, key, name, rule, func(fields []formField, item reflect.Value, name string) error {
-					return f.bindStruct(formSubForm(fields), item, elemRule, customSpecs, name)
+					return f.bindStruct(formSubForm(fields), item, elemRule, name)
 				}); err != nil {
 					return err
 				}
@@ -309,9 +309,9 @@ func (f *FormBodyParser) bindStruct(form map[string][]string, dest reflect.Value
 					return newErrReport(RequestErr, schemaBody, name, "typeMismatch", err)
 				}
 			}
-		} else if rule.kind == reflect.Struct || isSpecField {
-			// If this struct-like field has a custom spec format, treat it as a scalar
-			if _, isCustom := customSpecs.Find(string(rule.format)); isCustom || rule.format == utils.TimeObjectFormat {
+		} else if rule.kind == reflect.Struct || rule.spec != nil {
+			// A spec value and a time are read as one text value.
+			if rule.spec != nil || rule.format == utils.TimeObjectFormat {
 				if len(vals) > 0 {
 					if err := bindScalar(fieldVal, vals[0], rule, name); err != nil {
 						return err
@@ -330,7 +330,7 @@ func (f *FormBodyParser) bindStruct(form map[string][]string, dest reflect.Value
 					subForm[strings.TrimPrefix(k, prefix)] = v
 				}
 			}
-			if err := f.bindStruct(subForm, fieldVal, rule, customSpecs, name); err != nil {
+			if err := f.bindStruct(subForm, fieldVal, rule, name); err != nil {
 				return err
 			}
 		} else {
@@ -385,6 +385,19 @@ func formHasPrefix(form map[string][]string, prefix string) bool {
 		}
 	}
 	return false
+}
+
+// rejectFormSpec fails a value sent for a spec, or a list of specs, whose JSON form
+// isn't text. A form can't send an object or a list as one value.
+func rejectFormSpec(form map[string][]string, key, name string, rule *RuleDef) error {
+	value := rule.specRule()
+	if value == nil || value.spec.wire.readsText() {
+		return nil
+	}
+	if _, ok := form[key]; !ok && !formHasPrefix(form, key+".") {
+		return nil
+	}
+	return newErrReport(RequestErr, schemaBody, name, "typeMismatch", errSpecNotText)
 }
 
 // formField is one value of a list item, named without the item prefix.
@@ -493,7 +506,7 @@ func formBindField(parent reflect.Value, rule *RuleDef, key string) (reflect.Val
 // their text is base64, as it is in JSON. Any other fixed-size array can't be
 // bound from a form. It reports whether it handled the field.
 func bindFormBytes(field reflect.Value, t reflect.Type, vals []string, rule *RuleDef, key string) (bool, error) {
-	isBytes := t.Elem().Kind() == reflect.Uint8
+	isBytes := t.Elem().Kind() == reflect.Uint8 && (rule.item == nil || rule.item.spec == nil)
 	if t.Kind() != reflect.Array && !isBytes {
 		return false, nil
 	}

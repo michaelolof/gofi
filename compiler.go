@@ -88,7 +88,7 @@ func (s *serveMux) compileSchema(schema any, info Info) compiledSchema {
 						if in == "header" {
 							name = strings.ToLower(name)
 						}
-						ruleDefs := s.getFieldRuleDefs(rqff, true, val)
+						ruleDefs := s.getFieldRuleDefs(rqff, val)
 						pruleDefs.attach(name, ruleDefs)
 						var required *bool
 						if v := ruleDefs.hasRule("required"); v {
@@ -96,6 +96,7 @@ func (s *serveMux) compileSchema(schema any, info Info) compiledSchema {
 						}
 
 						tInfo := s.getTypeInfo(rqff.Type, val, name, ruleDefs)
+						mustUseTextSpec(ruleDefs, in, rqff)
 						if rqn != schemaCookies && !paramReadsFromText(ruleDefs) {
 							panic(fmt.Sprintf("gofi: %s field %s of type %s can't be read from text; use a primitive type, time.Time or a custom spec", in, rqff.Name, rqff.Type))
 						}
@@ -109,7 +110,7 @@ func (s *serveMux) compileSchema(schema any, info Info) compiledSchema {
 				case schemaBody:
 					val := getPrimitiveValFromParent(obj, rqf)
 					name := getFieldName(rqf)
-					ruleDefs := s.getFieldRuleDefs(rqf, false, val)
+					ruleDefs := s.getFieldRuleDefs(rqf, val)
 					optsObj.bodySchema = s.getTypeInfo(rqf.Type, val, name, ruleDefs)
 					optsObj.bodySchema.Nullable = false // a request body of null is rejected
 					optsObj.bodyDeclared = true
@@ -154,7 +155,7 @@ func (s *serveMux) compileSchema(schema any, info Info) compiledSchema {
 						}
 
 						val := getPrimitiveValFromParent(obj.FieldByName(rqf.Name), rqff)
-						ruleDefs := s.getFieldRuleDefs(rqff, true, val)
+						ruleDefs := s.getFieldRuleDefs(rqff, val)
 						pruleDefs.attach(name, ruleDefs)
 						var required *bool
 						if v := ruleDefs.hasRule("required"); v {
@@ -162,6 +163,7 @@ func (s *serveMux) compileSchema(schema any, info Info) compiledSchema {
 						}
 
 						tInfo := s.getTypeInfo(rqff.Type, val, name, ruleDefs)
+						mustUseTextSpec(ruleDefs, "response header", rqff)
 						if rqn == schemaHeaders && !paramReadsFromText(ruleDefs) {
 							panic(fmt.Sprintf("gofi: response header field %s of type %s can't be written as text; use a primitive type, time.Time or a custom spec", rqff.Name, rqff.Type))
 						}
@@ -176,7 +178,7 @@ func (s *serveMux) compileSchema(schema any, info Info) compiledSchema {
 				case schemaBody:
 					val := getPrimitiveValFromParent(obj, rqf)
 					name := getFieldName(rqf)
-					ruleDefs := s.getFieldRuleDefs(rqf, false, val)
+					ruleDefs := s.getFieldRuleDefs(rqf, val)
 					optsObj.responsesSchema[sf.Name] = s.getTypeInfo(rqf.Type, val, name, ruleDefs)
 					sRules.setResps(sf.Name, ruleDefs)
 				}
@@ -190,9 +192,8 @@ func (s *serveMux) compileSchema(schema any, info Info) compiledSchema {
 	}
 }
 
-// getFieldRuleDefs builds a field's rules from its tags. fromText says the field's
-// value arrives as text (a param, header or cookie) rather than in a body.
-func (s *serveMux) getFieldRuleDefs(sf reflect.StructField, fromText bool, defVal any) *RuleDef {
+// getFieldRuleDefs builds a field's rules from its tags.
+func (s *serveMux) getFieldRuleDefs(sf reflect.StructField, defVal any) *RuleDef {
 	if _, opts, _ := strings.Cut(sf.Tag.Get("json"), ","); slices.Contains(strings.Split(opts, ","), "string") {
 		panic(fmt.Sprintf("gofi: the json \",string\" option on field %s isn't supported", sf.Name))
 	}
@@ -210,7 +211,6 @@ func (s *serveMux) getFieldRuleDefs(sf reflect.StructField, fromText bool, defVa
 	tagList := make(map[string][]string)
 	var defStr string
 	var specID string
-	var fieldSpec CustomSpec
 	var rules []ruleOpts
 	var required bool
 	var present bool
@@ -237,8 +237,7 @@ func (s *serveMux) getFieldRuleDefs(sf reflect.StructField, fromText bool, defVa
 				}
 
 				specID = parseTagValue(tag, sf.Type)
-				var ok bool
-				if fieldSpec, ok = s.opts.customSpecs.Find(specID); !ok {
+				if _, ok := s.opts.customSpecs.Find(specID); !ok {
 					panic(fmt.Sprintf("gofi: unknown spec %q in spec tag on field %s; register custom specs with RegisterSpec before the routes that use them", specID, sf.Name))
 				}
 				tagList[stag] = []string{specID}
@@ -346,46 +345,14 @@ func (s *serveMux) getFieldRuleDefs(sf reflect.StructField, fromText bool, defVa
 		}
 	}
 
-	// A spec decodes its own default, whatever the field's kind. One that doesn't
-	// decode is a schema mistake, so it fails here rather than on every request.
-	var specDefault any
-	if fieldSpec != nil && defStr != "" {
-		var input any = defStr
-		if !fromText {
-			input = specDefaultInput(sf.Type, defStr)
-			defVal = input
-		}
-		decoded, err := decodeSpecValue(fieldSpec, input)
-		if err != nil {
-			panic(fmt.Sprintf("gofi: invalid default %q for spec %q on field %s: %v", defStr, specID, sf.Name, err))
-		}
-		specDefault = decoded
-	}
-
 	rtn := newRuleDef(sf, defStr, defVal, rules, required, present, max, nil, nil, nil)
 	rtn.tags = tagList
-	rtn.specDefault = specDefault
 	if parts, ok := tagList["json"]; ok {
 		rtn.skipJSON = len(parts) == 1 && parts[0] == "-"
 		rtn.omitEmpty = slices.Contains(parts[1:], "omitempty")
 		rtn.omitZero = slices.Contains(parts[1:], "omitzero")
 	}
 	return rtn
-}
-
-// specDefaultInput returns what Decode receives for a default tag on a body field:
-// what it would receive had the client sent that value. A number or bool field
-// reads as its own kind, and anything else is the tag's text.
-func specDefaultInput(t reflect.Type, text string) any {
-	for t.Kind() == reflect.Pointer {
-		t = t.Elem()
-	}
-	if k := t.Kind(); k != reflect.String && utils.IsPrimitiveKind(k) {
-		if v, err := utils.PrimitiveFromStr(k, text); err == nil {
-			return v
-		}
-	}
-	return text
 }
 
 // compileCookieField reports whether a cookie field is compiled, and panics on
@@ -403,8 +370,6 @@ func compileCookieField(f reflect.StructField) bool {
 	return true
 }
 
-// paramReadsFromText reports whether a compiled path, query or header field can
-// be read from its text value.
 // mustNotPromoteThroughPointer rejects a param, header or cookie field promoted
 // through an embedded pointer. Those locations have no value to allocate from.
 func mustNotPromoteThroughPointer(parent reflect.Type, f reflect.StructField, in string) {
@@ -417,8 +382,18 @@ func mustNotPromoteThroughPointer(parent reflect.Type, f reflect.StructField, in
 	}
 }
 
+// paramReadsFromText reports whether a compiled path, query or header field can
+// be read from its text value.
 func paramReadsFromText(r *RuleDef) bool {
-	return r.specKind != reflect.Invalid || utils.IsPrimitiveKind(r.kind) || r.format == utils.TimeObjectFormat
+	return r.spec != nil || utils.IsPrimitiveKind(r.kind) || r.format == utils.TimeObjectFormat
+}
+
+// mustUseTextSpec rejects a param or header field whose spec's JSON form isn't
+// text.
+func mustUseTextSpec(r *RuleDef, in string, f reflect.StructField) {
+	if r.spec != nil && !r.spec.wire.readsText() {
+		panic(fmt.Sprintf("gofi: %s field %s can't use spec %q: its JSON form %s isn't text", in, f.Name, r.spec.SpecID(), r.spec.wireType()))
+	}
 }
 
 // numericOneOfOption is the panic for a oneof option that isn't a number.
@@ -474,6 +449,16 @@ func (s *serveMux) getTypeInfo(typ reflect.Type, value any, name string, ruleDef
 
 func (s *serveMux) getTypeInfoRecursive(typ reflect.Type, value any, name string, ruleDefs *RuleDef) openapiSchema {
 
+	itemSpec := ""
+	if tag := ruleDefs.tags["spec"]; len(tag) > 0 {
+		if spec, _ := s.opts.customSpecs.Find(tag[0]); specReads(spec, typ) {
+			return s.getSpecTypeInfo(spec, typ, value, name, ruleDefs)
+		} else if !specReadsItems(spec, typ) {
+			panic(fmt.Sprintf("gofi: spec %q is for %s, but field %s is %s", tag[0], spec.valueType(), name, typ))
+		}
+		itemSpec = tag[0]
+	}
+
 	kind := typ.Kind()
 
 	// A type that contains itself would recurse until the process dies, which
@@ -498,7 +483,6 @@ func (s *serveMux) getTypeInfoRecursive(typ reflect.Type, value any, name string
 	var example any
 	var deprecated *bool
 	var description string
-	var specTag string
 	properties := make(map[string]openapiSchema)
 	requiredProps := make([]string, 0)
 
@@ -506,25 +490,8 @@ func (s *serveMux) getTypeInfoRecursive(typ reflect.Type, value any, name string
 	var isTime bool
 
 	if ruleDefs != nil {
-		minOpts := ruleDefs.ruleOptions("min")
-		minOpts = append(minOpts, ruleDefs.ruleOptions("gte")...)
-		for _, opt := range minOpts {
-			i, err := strconv.ParseFloat(opt, 64)
-			if err == nil {
-				min = &i
-				break
-			}
-		}
-
-		maxOpts := ruleDefs.ruleOptions("max")
-		maxOpts = append(maxOpts, ruleDefs.ruleOptions("lte")...)
-		for _, opt := range maxOpts {
-			i, err := strconv.ParseFloat(opt, 64)
-			if err == nil {
-				max = &i
-				break
-			}
-		}
+		min = ruleDefs.bound("min", "gte")
+		max = ruleDefs.bound("max", "lte")
 
 		// var items structFieldInfo
 		optStr = ruleDefs.ruleOptions("oneof")
@@ -549,186 +516,167 @@ func (s *serveMux) getTypeInfoRecursive(typ reflect.Type, value any, name string
 		if v, ok := ruleDefs.tags["pattern"]; ok && len(v) > 0 {
 			pattern = v[0]
 		}
-
-		if v, ok := ruleDefs.tags["spec"]; ok && len(v) > 0 {
-			specTag = v[0]
-		}
 	}
 
-	isCustom := false
-	if v, ok := s.opts.customSpecs.Find(specTag); ok {
+	switch kind {
+	case reflect.String:
 		enum = optsMapper(optStr, nil)
-		typeStr = v.Type()
-		format = v.Format()
-		ruleDefs.format = utils.ObjectFormats(specTag)
-		ruleDefs.specKind = kind
-		if kind == reflect.Pointer {
-			ruleDefs.specKind = typ.Elem().Kind()
-		}
-		if tag := ruleDefs.tags["example"]; len(tag) > 0 {
-			example = specExample(v.Type(), tag[0])
-		}
-		if value == nil && ruleDefs.defStr != "" {
-			value = ruleDefs.defStr
-		}
-		isCustom = true
-	}
+		format = ruleDefs.findRules([]string{"date", "date-time", "password", "byte", "binary", "email", "uuid", "uri", "hostname", "ipv4", "ipv6"}, "")
+		typeStr = "string"
 
-	if !isCustom {
-		switch kind {
-		case reflect.String:
-			enum = optsMapper(optStr, nil)
-			format = ruleDefs.findRules([]string{"date", "date-time", "password", "byte", "binary", "email", "uuid", "uri", "hostname", "ipv4", "ipv6"}, "")
+	case reflect.Int8, reflect.Int16, reflect.Int32, reflect.Uint8, reflect.Uint16, reflect.Uint32:
+		enum = optsMapper(optStr, func(s string) any {
+			v, err := strconv.Atoi(s)
+			if err != nil {
+				panic(numericOneOfOption(s, name))
+			}
+			return int32(v)
+		})
+		format = "int32"
+		typeStr = "integer"
+
+	case reflect.Int, reflect.Int64, reflect.Uint, reflect.Uint64:
+		enum = optsMapper(optStr, func(s string) any {
+			v, err := strconv.Atoi(s)
+			if err != nil {
+				panic(numericOneOfOption(s, name))
+			}
+			return int64(v)
+		})
+		format = "int64"
+		typeStr = "integer"
+
+	case reflect.Float32, reflect.Float64:
+		enum = optsMapper(optStr, func(s string) any {
+			v, err := strconv.ParseFloat(s, 32)
+			if err != nil {
+				panic(numericOneOfOption(s, name))
+			}
+			return float64(v)
+		})
+		format = "float"
+		if kind == reflect.Float64 {
+			format = "double"
+		}
+		typeStr = "number"
+
+	case reflect.Bool:
+		enum = []any{true, false}
+		format = "bool"
+		typeStr = "boolean"
+
+	case reflect.Slice, reflect.Array:
+		// []byte (no custom marshaler) → base64 string
+		if utils.IsByteSlice(typ) && itemSpec == "" {
 			typeStr = "string"
+			format = "byte"
+			ruleDefs.format = utils.ByteFormat
+			break
+		}
+		// json.RawMessage / json.Marshaler → free-form ("any JSON")
+		if utils.IsRawJSON(typ) {
+			typeStr = ""
+			format = ""
+			ruleDefs.format = utils.RawJSONFormat
+			break
+		}
+		typeStr = "array"
+		if tag := ruleDefs.tags["example"]; len(tag) > 0 {
+			example = jsonExample(tag[0], name, "array")
+		}
+		_ruleDefs := getItemRuleDef(typ.Elem())
+		if itemSpec != "" {
+			_ruleDefs.tags = map[string][]string{"spec": {itemSpec}}
+		}
+		ruleDefs.append(_ruleDefs)
+		i := s.getTypeInfoRecursive(typ.Elem(), value, name, _ruleDefs)
+		items = &i
 
-		case reflect.Int8, reflect.Int16, reflect.Int32, reflect.Uint8, reflect.Uint16, reflect.Uint32:
-			enum = optsMapper(optStr, func(s string) any {
-				v, err := strconv.Atoi(s)
-				if err != nil {
-					panic(numericOneOfOption(s, name))
-				}
-				return int32(v)
-			})
-			format = "int32"
-			typeStr = "integer"
+	case reflect.Map:
+		if typ.Key().Kind() != reflect.String {
+			panic(fmt.Sprintf("gofi: map field %s of type %s isn't supported; a map key must be a string type", name, typ))
+		}
+		typeStr = "object"
+		if tag := ruleDefs.tags["example"]; len(tag) > 0 && !utils.IsRawJSON(typ) {
+			example = jsonExample(tag[0], name, "object")
+		}
+		_ruleDefs := getItemRuleDef(typ.Elem())
+		if itemSpec != "" {
+			_ruleDefs.tags = map[string][]string{"spec": {itemSpec}}
+		}
+		ruleDefs.addProps(_ruleDefs)
+		i := s.getTypeInfoRecursive(typ.Elem(), value, name, _ruleDefs)
+		addProps = &i
 
-		case reflect.Int, reflect.Int64, reflect.Uint, reflect.Uint64:
-			enum = optsMapper(optStr, func(s string) any {
-				v, err := strconv.Atoi(s)
-				if err != nil {
-					panic(numericOneOfOption(s, name))
-				}
-				return int64(v)
-			})
-			format = "int64"
-			typeStr = "integer"
-
-		case reflect.Float32, reflect.Float64:
-			enum = optsMapper(optStr, func(s string) any {
-				v, err := strconv.ParseFloat(s, 32)
-				if err != nil {
-					panic(numericOneOfOption(s, name))
-				}
-				return float64(v)
-			})
-			format = "float"
-			if kind == reflect.Float64 {
-				format = "double"
+	case reflect.Struct:
+		switch typ {
+		case utils.TimeType:
+			enum = optsMapper(optStr, nil)
+			typeStr = "string"
+			ruleDefs.format = utils.TimeObjectFormat
+			if pattern == "" {
+				pattern = time.RFC3339Nano
 			}
-			typeStr = "number"
+			isTime = true
+			var layoutExample string
+			format, layoutExample = timeLayoutDocs(pattern)
+			if v, ok := ruleDefs.tags["example"]; ok && len(v) > 0 {
+				example = v[0]
+			} else if layoutExample != "" {
+				example = layoutExample
+			}
 
-		case reflect.Bool:
-			enum = []any{true, false}
-			format = "bool"
-			typeStr = "boolean"
+		case utils.CookieType:
+			enum = optsMapper(optStr, nil)
+			typeStr = "string"
+			format = string(utils.CookieObjectFormat)
+			ruleDefs.format = utils.CookieObjectFormat
 
-		case reflect.Slice, reflect.Array:
-			// []byte (no custom marshaler) → base64 string
-			if utils.IsByteSlice(typ) {
-				typeStr = "string"
-				format = "byte"
-				ruleDefs.format = utils.ByteFormat
-				break
+		case utils.MultipartFile:
+			typeStr = "string"
+			format = "binary"
+			if v, ok := ruleDefs.tags["example"]; ok && len(v) > 0 {
+				example = v[0]
 			}
-			// json.RawMessage / json.Marshaler → free-form ("any JSON")
-			if utils.IsRawJSON(typ) {
-				typeStr = ""
-				format = ""
-				ruleDefs.format = utils.RawJSONFormat
-				break
-			}
-			typeStr = "array"
-			if tag := ruleDefs.tags["example"]; len(tag) > 0 {
-				example = jsonExample(tag[0], name, "array")
-			}
-			_ruleDefs := getItemRuleDef(typ.Elem())
-			ruleDefs.append(_ruleDefs)
-			i := s.getTypeInfoRecursive(typ.Elem(), value, name, _ruleDefs)
-			items = &i
 
-		case reflect.Map:
-			if typ.Key().Kind() != reflect.String {
-				panic(fmt.Sprintf("gofi: map field %s of type %s isn't supported; a map key must be a string type", name, typ))
-			}
+		default:
 			typeStr = "object"
 			if tag := ruleDefs.tags["example"]; len(tag) > 0 && !utils.IsRawJSON(typ) {
 				example = jsonExample(tag[0], name, "object")
 			}
-			_ruleDefs := getItemRuleDef(typ.Elem())
-			ruleDefs.addProps(_ruleDefs)
-			i := s.getTypeInfoRecursive(typ.Elem(), value, name, _ruleDefs)
-			addProps = &i
-
-		case reflect.Struct:
-			switch typ {
-			case utils.TimeType:
-				enum = optsMapper(optStr, nil)
-				typeStr = "string"
-				ruleDefs.format = utils.TimeObjectFormat
-				if pattern == "" {
-					pattern = time.RFC3339Nano
+			obj := reflect.ValueOf(value)
+			for _, sf := range reflect.VisibleFields(typ) {
+				if isPromotedEmbed(sf) || !sf.IsExported() {
+					continue
 				}
-				isTime = true
-				var layoutExample string
-				format, layoutExample = timeLayoutDocs(pattern)
-				if v, ok := ruleDefs.tags["example"]; ok && len(v) > 0 {
-					example = v[0]
-				} else if layoutExample != "" {
-					example = layoutExample
+				val := getPrimitiveValFromParent(obj, sf)
+				name := getFieldName(sf)
+				if name == "-" {
+					continue
 				}
 
-			case utils.CookieType:
-				enum = optsMapper(optStr, nil)
-				typeStr = "string"
-				format = string(utils.CookieObjectFormat)
-				ruleDefs.format = utils.CookieObjectFormat
-
-			case utils.MultipartFile:
-				typeStr = "string"
-				format = "binary"
-				if v, ok := ruleDefs.tags["example"]; ok && len(v) > 0 {
-					example = v[0]
+				_ruleDefs := s.getFieldRuleDefs(sf, val)
+				ruleDefs.attach(name, _ruleDefs)
+				if _ruleDefs.hasRule("required") || _ruleDefs.hasRule("present") {
+					requiredProps = append(requiredProps, name)
 				}
-
-			default:
-				typeStr = "object"
-				if tag := ruleDefs.tags["example"]; len(tag) > 0 && !utils.IsRawJSON(typ) {
-					example = jsonExample(tag[0], name, "object")
-				}
-				obj := reflect.ValueOf(value)
-				for _, sf := range reflect.VisibleFields(typ) {
-					if isPromotedEmbed(sf) || !sf.IsExported() {
-						continue
-					}
-					val := getPrimitiveValFromParent(obj, sf)
-					name := getFieldName(sf)
-					if name == "-" {
-						continue
-					}
-
-					_ruleDefs := s.getFieldRuleDefs(sf, false, val)
-					ruleDefs.attach(name, _ruleDefs)
-					if _ruleDefs.hasRule("required") || _ruleDefs.hasRule("present") {
-						requiredProps = append(requiredProps, name)
-					}
-					properties[name] = s.getTypeInfoRecursive(sf.Type, val, name, _ruleDefs)
-				}
-
+				properties[name] = s.getTypeInfoRecursive(sf.Type, val, name, _ruleDefs)
 			}
 
-		case reflect.Pointer:
-			ruleDefs.kind = typ.Elem().Kind()
-			elem := s.getTypeInfoRecursive(typ.Elem(), value, name, ruleDefs)
-			// A nil pointer is written as null, so the document says it can be,
-			// unless a rule rejects it.
-			elem.Nullable = !ruleDefs.required && !ruleDefs.present
-			return elem
-
 		}
+
+	case reflect.Pointer:
+		ruleDefs.kind = typ.Elem().Kind()
+		elem := s.getTypeInfoRecursive(typ.Elem(), value, name, ruleDefs)
+		// A nil pointer is written as null, so the document says it can be,
+		// unless a rule rejects it.
+		elem.Nullable = !ruleDefs.required && !ruleDefs.present
+		return elem
+
 	}
 
 	// A type that decodes itself reads the raw JSON value, whatever its kind.
-	if ruleDefs != nil && specTag == "" && typ != utils.TimeType && (typ == jsonNumberType || reflect.PointerTo(typ).Implements(jsonUnmarshalerType)) {
+	if ruleDefs != nil && typ != utils.TimeType && (typ == jsonNumberType || reflect.PointerTo(typ).Implements(jsonUnmarshalerType)) {
 		ruleDefs.format = utils.RawJSONFormat
 	}
 	if typ == jsonNumberType {
@@ -764,6 +712,115 @@ func (s *serveMux) getTypeInfoRecursive(typ reflect.Type, value any, name string
 	rtn.setBounds(min, max, isTime)
 
 	return rtn
+}
+
+// specReads reports whether a field of type typ holds a value spec reads: its
+// type or a pointer to it.
+func specReads(spec CustomSpec, typ reflect.Type) bool {
+	want := spec.valueType()
+	return typ == want || (typ.Kind() == reflect.Pointer && typ.Elem() == want)
+}
+
+// specReadsItems reports whether typ is a list or map that can hold values spec
+// reads. Its items are checked when they are compiled.
+func specReadsItems(spec CustomSpec, typ reflect.Type) bool {
+	if typ.Kind() == reflect.Pointer {
+		typ = typ.Elem()
+	}
+	switch typ.Kind() {
+	case reflect.Slice, reflect.Array:
+		// []byte and types that decode themselves are one value, not a list.
+		return !utils.IsRawJSON(typ) && (!utils.IsByteSlice(typ) || typ.Elem() == spec.valueType())
+	case reflect.Map:
+		return !utils.IsRawJSON(typ)
+	}
+	return false
+}
+
+// getSpecTypeInfo compiles a field that a custom spec reads and writes. The spec's
+// JSON form decides the document, and the field's tags add to it.
+func (s *serveMux) getSpecTypeInfo(spec CustomSpec, typ reflect.Type, value any, name string, ruleDefs *RuleDef) openapiSchema {
+	if slices.Contains(s.compilingSpecs, spec.SpecID()) {
+		panic(fmt.Sprintf("gofi: spec %q contains itself, which isn't supported", spec.SpecID()))
+	}
+	s.compilingSpecs = append(s.compilingSpecs, spec.SpecID())
+	defer func() { s.compilingSpecs = s.compilingSpecs[:len(s.compilingSpecs)-1] }()
+
+	wire := getItemRuleDef(spec.wireType())
+	if layout := ruleDefs.tags["pattern"]; len(layout) > 0 && spec.wireType() == utils.TimeType {
+		wire.tags = map[string][]string{"pattern": layout}
+	}
+	rtn := s.getTypeInfoRecursive(spec.wireType(), nil, name, wire)
+	rtn.Nullable = typ.Kind() == reflect.Pointer && !ruleDefs.required && !ruleDefs.present
+	rtn.ParentRequired = ruleDefs.required || ruleDefs.present
+	ruleDefs.spec = &fieldSpec{CustomSpec: spec, wire: wire}
+
+	if v := spec.Format(); v != "" {
+		rtn.Format = v
+	}
+	if tag := ruleDefs.tags["description"]; len(tag) > 0 {
+		rtn.Description = tag[0]
+	}
+	if tag := ruleDefs.tags["deprecated"]; len(tag) > 0 {
+		if v, err := strconv.ParseBool(tag[0]); err == nil && v {
+			rtn.Deprecated = &v
+		}
+	}
+	if tag := ruleDefs.tags["pattern"]; len(tag) > 0 && spec.wireType() != utils.TimeType {
+		rtn.Pattern = tag[0]
+	}
+	if tag := ruleDefs.tags["example"]; len(tag) > 0 {
+		switch rtn.Type {
+		case "object", "array":
+			rtn.Example = jsonExample(tag[0], name, rtn.Type)
+		default:
+			rtn.Example = specExample(rtn.Type, tag[0])
+		}
+	}
+
+	// The field's rules check the decoded value. They describe what the client
+	// sends only when that is one value too.
+	if wire.readsText() {
+		if options := ruleDefs.ruleOptions("oneof"); options != nil {
+			rtn.Enum = optsMapper(options, func(option string) any { return specExample(rtn.Type, option) })
+		}
+		rtn.setBounds(ruleDefs.bound("min", "gte"), ruleDefs.bound("max", "lte"), wire.format == utils.TimeObjectFormat)
+	}
+
+	s.setSpecDefault(value, ruleDefs, &rtn)
+	return rtn
+}
+
+// setSpecDefault decodes a spec field's default tag. One that doesn't decode is a
+// schema mistake, so it fails here rather than on every request.
+func (s *serveMux) setSpecDefault(value any, ruleDefs *RuleDef, doc *openapiSchema) {
+	spec := ruleDefs.spec
+	if ruleDefs.defStr == "" {
+		// A value set on the schema itself is already decoded.
+		ruleDefs.defVal = nil
+		if v := reflect.ValueOf(value); v.IsValid() && specReads(spec, v.Type()) {
+			if v.Type() != spec.valueType() {
+				v = v.Elem()
+			}
+			if encoded, err := spec.encodeValue(v.Interface()); err == nil {
+				ruleDefs.defVal = v.Interface()
+				ruleDefs.spec.defVal = v.Interface()
+				doc.Default = encoded
+			}
+		}
+		return
+	}
+
+	if !ruleDefs.spec.wire.readsText() {
+		panic(fmt.Sprintf("gofi: default tag on field %s isn't supported, because the JSON form of spec %q isn't text", ruleDefs.fieldName, spec.SpecID()))
+	}
+	decoded, err := ruleDefs.decodeSpecText(ruleDefs.defStr)
+	if err != nil {
+		panic(fmt.Sprintf("gofi: invalid default %q for spec %q on field %s: %v", ruleDefs.defStr, spec.SpecID(), ruleDefs.fieldName, err))
+	}
+	ruleDefs.defVal = ruleDefs.defStr
+	ruleDefs.spec.defVal = decoded
+	doc.Default = specExample(doc.Type, ruleDefs.defStr)
 }
 
 // timeLayoutReference is formatted with a field's layout to show clients the

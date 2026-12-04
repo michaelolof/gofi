@@ -32,7 +32,7 @@ func compiledJSONBindDepth(rule *RuleDef) (int, bool) {
 	if rule.typ == nil || rule.typ.Kind() == reflect.Pointer {
 		return 0, false
 	}
-	if rule.format != "" && rule.format != utils.TimeObjectFormat {
+	if rule.spec != nil || (rule.format != "" && rule.format != utils.TimeObjectFormat) {
 		return 0, false
 	}
 	if rule.format == utils.TimeObjectFormat {

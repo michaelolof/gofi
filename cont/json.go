@@ -302,8 +302,7 @@ func GetNodeByKind(node *fastjson.Value, kind reflect.Kind, format utils.ObjectF
 			}
 			return string(v), nil
 		default:
-			// If the format is a custom spec ID (not empty), extract
-			// the raw JSON value so the caller can pass it to spec.Decode().
+			// An http.Cookie is read as the value that was sent.
 			if format != "" {
 				v, err := extractRawValue(node)
 				if err != nil {
@@ -320,31 +319,6 @@ func GetNodeByKind(node *fastjson.Value, kind reflect.Kind, format utils.ObjectF
 	default:
 		panic(fmt.Sprintf("unsupported kind '%s' passed in GetNodeByKind(...)", kind.String()))
 	}
-}
-
-// GetSpecNode returns node's JSON value for a custom spec to decode into a
-// field of the given kind. A missing or null node returns EOF, as GetNodeByKind
-// does.
-//
-// A string field only accepts a JSON string, so any other type is rejected here,
-// before Decode runs. A number or bool field is read as its own kind, which keeps
-// large integers exact, and gets the value as sent when that read fails, so a
-// spec can take an amount sent as text. Any other field gets the value as sent:
-// a string, float64 or bool for a scalar, and the raw JSON bytes for an object or
-// array.
-func GetSpecNode(node *fastjson.Value, kind reflect.Kind) (any, error) {
-	if node == nil || node.Type() == fastjson.TypeNull {
-		return EOF, nil
-	}
-	if kind == reflect.String {
-		return GetNodeByKind(node, kind, "")
-	}
-	if utils.IsPrimitiveKind(kind) {
-		if v, err := GetNodeByKind(node, kind, ""); err == nil {
-			return v, nil
-		}
-	}
-	return extractRawValue(node)
 }
 
 func (p *ParsedJson) Exist(keys ...string) bool {
@@ -504,7 +478,7 @@ func GetAnyValueFromNode(node *fastjson.Value) (any, error) {
 	return nil, errors.New("unknown value passed to GetAnyValueFromNode")
 }
 
-// extractRawValue extracts the raw value from a fastjson node for custom spec decoding.
+// extractRawValue extracts the raw value from a fastjson node.
 // For string nodes, returns the string; for numbers, returns float64; for bools, returns bool.
 func extractRawValue(node *fastjson.Value) (any, error) {
 	switch node.Type() {

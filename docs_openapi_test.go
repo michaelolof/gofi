@@ -300,6 +300,101 @@ func TestOpenAPISpec_ExampleAndDefaultOnSpecFields(t *testing.T) {
 	assert.Contains(t, string(raw), `"example":"0123456789abcdef0123456789abcdef"`, "params keep their example too")
 }
 
+// A spec's JSON form decides what the document shows.
+func TestOpenAPISpec_SpecJSONForms(t *testing.T) {
+	type deadline struct{ at time.Time }
+	type schema struct {
+		Request struct {
+			Query struct {
+				ID    specID     `json:"id" spec:"spec-id"`
+				Count *specCents `json:"count" spec:"spec-count" validate:"min=1,max=9" default:"3"`
+			}
+			Body struct {
+				Money   specMoney            `json:"money" spec:"spec-money" validate:"required" description:"The price." example:"{\"amount\":5,\"currency\":\"NGN\"}"`
+				Ptr     *specMoney           `json:"ptr" spec:"spec-money" deprecated:"true"`
+				Must    *specMoney           `json:"must" spec:"spec-money" validate:"required"`
+				Point   specPoint            `json:"point" spec:"spec-point" example:"[1,2]"`
+				Bounded specTags             `json:"bounded" spec:"spec-tags" validate:"min=1,max=3"`
+				IDs     []specID             `json:"ids" spec:"spec-id" validate:"min=1,max=3" example:"[\"a\"]"`
+				PIDs    []*specID            `json:"pids" spec:"spec-id"`
+				Map     map[string]specMoney `json:"map" spec:"spec-money"`
+				Nested  [][]specName         `json:"nested" spec:"spec-name"`
+				PName   *specName            `json:"pname" spec:"spec-ptr"`
+				Level   specCents            `json:"level" spec:"spec-count" validate:"oneof=1 2" default:"1" example:"2"`
+				Any     specID               `json:"any" spec:"spec-unchecked-id"`
+				At      deadline             `json:"at" spec:"deadline"`
+				Day     deadline             `json:"day" spec:"deadline" pattern:"2006-01-02"`
+				Clock   deadline             `json:"clock" spec:"deadline" pattern:"15:04"`
+			}
+		}
+	}
+	r := NewRouter()
+	r.RegisterSpec(specKindSpecs()...)
+	r.RegisterSpec(DefineCustomSpec(SpecDefinition[deadline, time.Time]{SpecID: "deadline",
+		Encode: func(d deadline) (time.Time, error) { return d.at, nil },
+		Decode: func(at time.Time) (deadline, error) { return deadline{at}, nil }}))
+	r.Post("/s", RouteOptions{Schema: &schema{}, Handler: func(c Context) error { return nil }})
+	spec := specJSON(t, r, DocsOptions{})
+	post := dig(t, spec, "paths", "/s", "post").(map[string]any)
+
+	const money = `{"type":"object","required":["amount","currency"],"properties":{
+		"amount":{"type":"integer","format":"int64","minimum":1,"description":"Minor units.","example":1500},
+		"currency":{"type":"string","enum":["NGN","USD"]}}`
+	props := dig(t, post, "requestBody", "content", "application/json", "schema", "properties").(map[string]any)
+	for name, want := range map[string]string{
+		"money":   money + `,"description":"The price.","example":{"amount":5,"currency":"NGN"}}`,
+		"ptr":     money + `,"nullable":true,"deprecated":true}`,
+		"must":    money + `}`,
+		"point":   `{"type":"array","items":{"type":"number","format":"double"},"example":[1,2]}`,
+		"bounded": `{"type":"string","minLength":1,"maxLength":3}`,
+		"ids":     `{"type":"array","minItems":1,"maxItems":3,"items":{"type":"string","format":"hex"},"example":["a"]}`,
+		"pids":    `{"type":"array","items":{"type":"string","format":"hex","nullable":true}}`,
+		"map":     `{"type":"object","additionalProperties":` + money + `}}`,
+		"nested":  `{"type":"array","items":{"type":"array","items":{"type":"string"}}}`,
+		"pname":   `{"type":"string","nullable":true}`,
+		"level":   `{"type":"integer","format":"int64","enum":[1,2],"default":1,"example":2}`,
+		"any":     `{}`,
+		"at":      `{"type":"string","format":"date-time"}`,
+		"day":     `{"type":"string","format":"date"}`,
+		"clock":   `{"type":"string","example":"15:04"}`,
+	} {
+		raw, err := json.Marshal(props[name])
+		require.NoError(t, err)
+		assert.JSONEq(t, want, string(raw), name)
+	}
+
+	raw, err := json.Marshal(post["parameters"])
+	require.NoError(t, err)
+	assert.JSONEq(t, `[
+		{"in":"query","name":"id","schema":{"type":"string","format":"hex"}},
+		{"in":"query","name":"count","schema":{"type":"integer","format":"int64","minimum":1,"maximum":9,"default":3}}]`, string(raw))
+
+	t.Run("a default set on the schema value", func(t *testing.T) {
+		type preset struct {
+			Request struct {
+				Body struct {
+					V specName `json:"v" spec:"spec-name"`
+				}
+			}
+		}
+		s := &preset{}
+		s.Request.Body.V = "preset"
+		r := NewRouter()
+		r.RegisterSpec(specKindSpecs()...)
+		var got specName
+		r.Post("/p", RouteOptions{Schema: s, Handler: func(c Context) error {
+			b, err := ValidateAndBind[preset](c)
+			if err == nil {
+				got = b.Request.Body.V
+			}
+			return err
+		}})
+		_, err := r.Test(TestOptions{Method: "POST", Path: "/p", Headers: specJSONHeaders, Body: strings.NewReader(`{}`)})
+		require.NoError(t, err)
+		assert.Equal(t, specName("preset"), got)
+	})
+}
+
 // Routes lists every route, documented or not, so a test can walk all of them.
 func TestRoutesListsEveryRoute(t *testing.T) {
 	type schema struct {

@@ -30,7 +30,7 @@ The `Request` struct defines the expected input. Gofi binds data from the HTTP r
 | **`Cookie`** | HTTP Cookies | Maps to request cookies. Supports primitive types or `http.Cookie`. |
 | **`Body`** | Request Body | Maps to the request body (JSON, XML, etc.). |
 
-A `Path`, `Query` or `Header` field is a primitive type, `time.Time` or a type with a custom spec. A `Cookie` field is a primitive type or `http.Cookie`, and doesn't use a spec. Anything else panics when the route is registered, because it could never bind.
+A `Path`, `Query` or `Header` field is a primitive type, `time.Time` or a type with a custom spec whose JSON form is one of these. A `Cookie` field is a primitive type or `http.Cookie`, and doesn't use a spec. Anything else panics when the route is registered, because it could never bind.
 
 In a JSON, form or multipart body, or a JSON response, a `[]byte` or `[N]byte` field with no spec is a base64 string, which is what OpenAPI documents. A `[N]byte` value of the wrong length is a 400.
 

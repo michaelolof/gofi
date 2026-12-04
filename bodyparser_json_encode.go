@@ -25,7 +25,6 @@ import (
 // one, and the field path is only built when an error is reported.
 type jsonEncoder struct {
 	buf     *bytes.Buffer
-	specs   CustomSpecs
 	path    requestPath
 	scratch []byte // reordering space for map entries
 }
@@ -58,33 +57,8 @@ func (e *jsonEncoder) encode(val reflect.Value, rules *RuleDef) error {
 		return nil
 	}
 
-	if rules != nil {
-		if spec, ok := e.specs.Find(string(rules.format)); ok {
-			// A pointer field counts as the type it points to, as it does for
-			// Decode, and a nil one has no value to encode.
-			for val.Kind() == reflect.Pointer {
-				if val.IsNil() {
-					e.buf.WriteString("null")
-					return nil
-				}
-				val = val.Elem()
-			}
-			s, err := spec.Encode(val.Interface())
-			if err != nil {
-				return e.fail("typeMismatch", err)
-			}
-			switch spec.Type() {
-			case "integer", "number", "boolean":
-				// The document says this isn't a string, so the value isn't quoted.
-				if !isJSONScalar(s, spec.Type()) {
-					return e.fail("typeMismatch", fmt.Errorf("spec %s encoded %q, which isn't a %s", spec.SpecID(), s, spec.Type()))
-				}
-				e.buf.WriteString(s)
-				return nil
-			}
-			e.writeString(s)
-			return nil
-		}
+	if rules != nil && rules.spec != nil {
+		return e.encodeSpec(val, rules)
 	}
 
 	t := val.Type()
@@ -146,7 +120,7 @@ func (e *jsonEncoder) encode(val reflect.Value, rules *RuleDef) error {
 			return nil
 		}
 	}
-	if k := t.Kind(); (k == reflect.Slice || k == reflect.Array) && t.Elem().Kind() == reflect.Uint8 && jsonTypeInfoFor(t).byteSlice {
+	if k := t.Kind(); (k == reflect.Slice || k == reflect.Array) && t.Elem().Kind() == reflect.Uint8 && jsonTypeInfoFor(t).byteSlice && !hasItemSpec(rules) {
 		if k == reflect.Slice && val.IsNil() {
 			e.buf.WriteString("null")
 			return nil
@@ -201,6 +175,32 @@ func (e *jsonEncoder) encode(val reflect.Value, rules *RuleDef) error {
 		return e.fail("typeMismatch", fmt.Errorf("%s cannot be encoded as JSON", val.Type()))
 	}
 	return nil
+}
+
+// hasItemSpec reports whether the items of a list are written through a spec.
+func hasItemSpec(rules *RuleDef) bool {
+	return rules != nil && rules.item != nil && rules.item.spec != nil
+}
+
+// encodeSpec writes val through its custom spec.
+func (e *jsonEncoder) encodeSpec(val reflect.Value, rules *RuleDef) error {
+	v, ok := rules.specValue(val)
+	if !ok {
+		e.buf.WriteString("null")
+		return nil
+	}
+	if text, ok, err := rules.spec.encodeString(v); err != nil {
+		return e.fail("typeMismatch", err)
+	} else if ok {
+		e.writeString(text)
+		return nil
+	}
+
+	encoded, err := rules.spec.encodeValue(v)
+	if err != nil {
+		return e.fail("typeMismatch", err)
+	}
+	return e.encode(reflect.ValueOf(encoded), rules.spec.wire)
 }
 
 func (e *jsonEncoder) encodeArray(val reflect.Value, rules *RuleDef) error {

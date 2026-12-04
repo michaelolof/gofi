@@ -1346,7 +1346,7 @@ func TestCustomSpecBody_JSON(t *testing.T) {
 		}
 
 		m := NewRouter()
-		m.RegisterSpec(&vendorSpec{})
+		m.RegisterSpec(UseSpec(vendorSpec{}))
 		m.Inject(InjectOptions{
 			Path:   "/test",
 			Method: "POST",
@@ -1376,7 +1376,7 @@ func TestCustomSpecBody_JSON(t *testing.T) {
 		}
 
 		m := NewRouter()
-		m.RegisterSpec(&vendorSpec{})
+		m.RegisterSpec(UseSpec(vendorSpec{}))
 		m.Inject(InjectOptions{
 			Path:   "/test",
 			Method: "POST",
@@ -1406,7 +1406,7 @@ func TestCustomSpecBody_JSON(t *testing.T) {
 		}
 
 		m := NewRouter()
-		m.RegisterSpec(&vendorSpec{})
+		m.RegisterSpec(UseSpec(vendorSpec{}))
 		m.Inject(InjectOptions{
 			Path:   "/test",
 			Method: "POST",
@@ -1435,7 +1435,7 @@ func TestCustomSpecBody_JSON(t *testing.T) {
 		}
 
 		m := NewRouter()
-		m.RegisterSpec(&vendorSpec{})
+		m.RegisterSpec(UseSpec(vendorSpec{}))
 		m.Inject(InjectOptions{
 			Path:   "/test",
 			Method: "POST",
@@ -1467,7 +1467,7 @@ func TestCustomSpecBody_JSON(t *testing.T) {
 		}
 
 		m := NewRouter()
-		m.RegisterSpec(&vendorSpec{})
+		m.RegisterSpec(UseSpec(vendorSpec{}))
 		m.Inject(InjectOptions{
 			Path:   "/test",
 			Method: "POST",
@@ -1499,7 +1499,7 @@ func TestCustomSpecBody_JSON(t *testing.T) {
 		}
 
 		m := NewRouter()
-		m.RegisterSpec(&vendorSpec{})
+		m.RegisterSpec(UseSpec(vendorSpec{}))
 		m.Inject(InjectOptions{
 			Path:   "/test",
 			Method: "POST",
@@ -1528,7 +1528,7 @@ func TestCustomSpecBody_Form(t *testing.T) {
 		}
 
 		m := NewRouter()
-		m.RegisterSpec(&vendorSpec{})
+		m.RegisterSpec(UseSpec(vendorSpec{}))
 		m.Inject(InjectOptions{
 			Path:    "/test",
 			Method:  "POST",
@@ -1559,7 +1559,7 @@ func TestCustomSpecBody_Form(t *testing.T) {
 		}
 
 		m := NewRouter()
-		m.RegisterSpec(&vendorSpec{})
+		m.RegisterSpec(UseSpec(vendorSpec{}))
 		m.Inject(InjectOptions{
 			Path:    "/test",
 			Method:  "POST",
@@ -1593,7 +1593,7 @@ func TestCustomSpecBody_Multipart(t *testing.T) {
 		}
 
 		m := NewRouter()
-		m.RegisterSpec(&vendorSpec{})
+		m.RegisterSpec(UseSpec(vendorSpec{}))
 		m.Inject(InjectOptions{
 			Path:    "/test",
 			Method:  "POST",
@@ -1632,7 +1632,7 @@ func TestCustomSpecBody_Regression(t *testing.T) {
 		}
 
 		m := NewRouter()
-		m.RegisterSpec(&vendorSpec{})
+		m.RegisterSpec(UseSpec(vendorSpec{}))
 		m.Inject(InjectOptions{
 			Path:   "/test/:custom",
 			Method: "GET",
@@ -1662,7 +1662,7 @@ func TestCustomSpecBody_Regression(t *testing.T) {
 		}
 
 		m := NewRouter()
-		m.RegisterSpec(&vendorSpec{})
+		m.RegisterSpec(UseSpec(vendorSpec{}))
 		m.Inject(InjectOptions{
 			Path:   "/test",
 			Query:  map[string]string{"custom": "query-value"},
@@ -1692,7 +1692,7 @@ func TestCustomSpecBody_Regression(t *testing.T) {
 		}
 
 		m := NewRouter()
-		m.RegisterSpec(&vendorSpec{})
+		m.RegisterSpec(UseSpec(vendorSpec{}))
 		m.Inject(InjectOptions{
 			Path:    "/test",
 			Headers: map[string]string{"custom": "header-value"},
@@ -1713,8 +1713,7 @@ func TestCustomSpecBody_Regression(t *testing.T) {
 	})
 }
 
-// A custom spec decodes one value from its text form, whatever the Go kind of
-// the type it produces. These types cover the kinds 97e1e9c did not.
+// Specs whose JSON form is one value, for Go types of every kind.
 type (
 	specID     [16]byte // a UUID or ULID kept in binary form
 	specTags   []string
@@ -1723,133 +1722,138 @@ type (
 	specName   string
 )
 
-func specKindSpecs() []CustomSpec {
-	text := func(val any) (string, error) {
-		s, ok := val.(string)
-		if !ok {
-			return "", errors.New("want a string")
-		}
-		return s, nil
+// Specs whose JSON form is an object or a list.
+type (
+	specMoney struct {
+		cents    int64
+		currency string
 	}
+	specMoneyJSON struct {
+		Amount   int64  `json:"amount" validate:"required,min=1" description:"Minor units." example:"1500"`
+		Currency string `json:"currency" validate:"required,oneof=NGN USD"`
+	}
+	specPoint struct{ x, y float64 }
+	specOrder struct {
+		id    specID
+		total specMoney
+		tags  []specID
+	}
+	specOrderJSON struct {
+		ID    specID    `json:"id" spec:"spec-id" validate:"required"`
+		Total specMoney `json:"total" spec:"spec-money" validate:"required"`
+		Tags  []specID  `json:"tags" spec:"spec-id"`
+	}
+)
 
+type specMoneySpec struct{}
+
+func (specMoneySpec) SpecID() string { return "spec-money" }
+
+func (specMoneySpec) Format() string { return "" }
+
+func (specMoneySpec) Encode(m specMoney) (specMoneyJSON, error) {
+	return specMoneyJSON{m.cents, m.currency}, nil
+}
+
+func (specMoneySpec) Decode(in specMoneyJSON) (specMoney, error) {
+	if in.Amount == 13 {
+		return specMoney{}, errors.New("13 is unlucky")
+	}
+	return specMoney{in.Amount, in.Currency}, nil
+}
+
+func specKindSpecs() []CustomSpec {
 	return []CustomSpec{
-		DefineCustomSpec(SpecDefinition{
-			SpecID: "spec-id", Type: "string", Format: "hex",
-			Encode: func(val any) (string, error) { id := val.(specID); return hex.EncodeToString(id[:]), nil },
-			Decode: func(val any) (any, error) {
-				s, err := text(val)
-				if err != nil {
-					return nil, err
-				}
+		DefineCustomSpec(SpecDefinition[specID, string]{
+			SpecID: "spec-id", Format: "hex",
+			Encode: func(id specID) (string, error) { return hex.EncodeToString(id[:]), nil },
+			Decode: func(s string) (specID, error) {
 				b, err := hex.DecodeString(s)
 				if err != nil || len(b) != 16 {
-					return nil, errors.New("want 32 hex digits")
+					return specID{}, errors.New("want 32 hex digits")
 				}
 				return specID(b), nil
 			},
 		}),
-		DefineCustomSpec(SpecDefinition{
-			SpecID: "spec-tags", Type: "string",
-			Encode: func(val any) (string, error) { return strings.Join(val.(specTags), ","), nil },
-			Decode: func(val any) (any, error) { s, err := text(val); return specTags(strings.Split(s, ",")), err },
+		DefineCustomSpec(SpecDefinition[specTags, string]{
+			SpecID: "spec-tags",
+			Encode: func(tags specTags) (string, error) { return strings.Join(tags, ","), nil },
+			Decode: func(s string) (specTags, error) { return strings.Split(s, ","), nil },
 		}),
-		DefineCustomSpec(SpecDefinition{
-			SpecID: "spec-cents", Type: "string",
-			Encode: func(val any) (string, error) { return strconv.FormatInt(int64(val.(specCents)), 10), nil },
-			Decode: func(val any) (any, error) {
-				s, err := text(val)
-				if err != nil {
-					return nil, err
-				}
+		DefineCustomSpec(SpecDefinition[specCents, string]{
+			SpecID: "spec-cents",
+			Encode: func(c specCents) (string, error) { return strconv.FormatInt(int64(c), 10), nil },
+			Decode: func(s string) (specCents, error) {
 				n, err := strconv.ParseInt(strings.ReplaceAll(s, ".", ""), 10, 64)
 				return specCents(n), err
 			},
 		}),
-		DefineCustomSpec(SpecDefinition{
-			SpecID: "spec-labels", Type: "string",
-			Encode: func(val any) (string, error) { return "", nil },
-			Decode: func(val any) (any, error) {
-				s, err := text(val)
+		DefineCustomSpec(SpecDefinition[specLabels, string]{
+			SpecID: "spec-labels",
+			Encode: func(specLabels) (string, error) { return "", nil },
+			Decode: func(s string) (specLabels, error) {
 				k, v, _ := strings.Cut(s, "=")
-				return specLabels{k: v}, err
+				return specLabels{k: v}, nil
 			},
 		}),
-		// Decode returns a pointer, as CHAIN's OptionalWalletScopeParameterSpec does.
-		DefineCustomSpec(SpecDefinition{
-			SpecID: "spec-ptr", Type: "string",
-			Encode: func(val any) (string, error) { return string(*val.(*specName)), nil },
-			Decode: func(val any) (any, error) {
-				s, err := text(val)
-				name := specName(s)
-				return &name, err
-			},
+		// The value is a pointer, so Decode can return no value.
+		DefineCustomSpec(SpecDefinition[*specName, string]{
+			SpecID: "spec-ptr",
+			Encode: func(name *specName) (string, error) { return string(*name), nil },
+			Decode: func(s string) (*specName, error) { name := specName(s); return &name, nil },
 		}),
-		DefineCustomSpec(SpecDefinition{
-			SpecID: "spec-name", Type: "string",
-			Encode: func(val any) (string, error) { return string(val.(specName)), nil },
-			Decode: func(val any) (any, error) { s, err := text(val); return specName(s), err },
+		DefineCustomSpec(SpecDefinition[*specName, string]{
+			SpecID: "spec-none",
+			Encode: func(*specName) (string, error) { return "", nil },
+			Decode: func(string) (*specName, error) { return nil, nil },
 		}),
-		// An unchecked assertion. A string field is only ever given a string, so
-		// a client can't make this panic.
-		DefineCustomSpec(SpecDefinition{
-			SpecID: "spec-unchecked", Type: "string",
-			Encode: func(val any) (string, error) { return string(val.(specName)), nil },
-			Decode: func(val any) (any, error) { return specName(val.(string)), nil },
+		DefineCustomSpec(SpecDefinition[specName, string]{
+			SpecID: "spec-name",
+			Encode: func(name specName) (string, error) { return string(name), nil },
+			Decode: func(s string) (specName, error) { return specName(s), nil },
 		}),
-		// Unchecked assertions on fields that can receive a type they don't expect.
-		DefineCustomSpec(SpecDefinition{
-			SpecID: "spec-unchecked-id", Type: "string",
-			Encode: func(val any) (string, error) { return "", nil },
-			Decode: func(val any) (any, error) { _ = val.(string); return specID{1}, nil },
+		// Unchecked assertions on a JSON form that can hold any type.
+		DefineCustomSpec(SpecDefinition[specID, any]{
+			SpecID: "spec-unchecked-id",
+			Encode: func(specID) (any, error) { return nil, nil },
+			Decode: func(val any) (specID, error) { _ = val.(string); return specID{1}, nil },
 		}),
-		DefineCustomSpec(SpecDefinition{
-			SpecID: "spec-unchecked-count", Type: "integer",
-			Encode: func(val any) (string, error) { return "", nil },
-			Decode: func(val any) (any, error) { return specCents(val.(int64)), nil },
-		}),
-		// A spec that finds no value.
-		DefineCustomSpec(SpecDefinition{
-			SpecID: "spec-none", Type: "string",
-			Encode: func(val any) (string, error) { return "", nil },
-			Decode: func(val any) (any, error) { return nil, nil },
-		}),
-		// Specs whose Decode disagrees with the field they are put on.
-		DefineCustomSpec(SpecDefinition{
-			SpecID: "spec-wrong-id", Type: "string",
-			Encode: func(val any) (string, error) { return "", nil },
-			Decode: func(val any) (any, error) { return specID{1}, nil },
-		}),
-		DefineCustomSpec(SpecDefinition{
-			SpecID: "spec-wrong-float", Type: "number",
-			Encode: func(val any) (string, error) { return "", nil },
-			Decode: func(val any) (any, error) { return 12.7, nil },
-		}),
-		DefineCustomSpec(SpecDefinition{
-			SpecID: "spec-wrong-rune", Type: "integer",
-			Encode: func(val any) (string, error) { return "", nil },
-			Decode: func(val any) (any, error) { return 65, nil },
+		DefineCustomSpec(SpecDefinition[specCents, any]{
+			SpecID: "spec-unchecked-count",
+			Encode: func(specCents) (any, error) { return nil, nil },
+			Decode: func(val any) (specCents, error) { return specCents(val.(int)), nil },
 		}),
 		// A failed assertion on something other than the input: a server bug.
-		DefineCustomSpec(SpecDefinition{
-			SpecID: "spec-bug", Type: "string",
-			Encode: func(val any) (string, error) { return "", nil },
-			Decode: func(val any) (any, error) {
+		DefineCustomSpec(SpecDefinition[specName, string]{
+			SpecID: "spec-bug",
+			Encode: func(specName) (string, error) { return "", nil },
+			Decode: func(string) (specName, error) {
 				var cache any = 42
-				return cache.(string), nil
+				return cache.(specName), nil
 			},
 		}),
-		DefineCustomSpec(SpecDefinition{
-			SpecID: "spec-count", Type: "integer",
-			Encode: func(val any) (string, error) { return strconv.FormatInt(int64(val.(specCents)), 10), nil },
-			Decode: func(val any) (any, error) {
-				n, ok := val.(int64)
-				if !ok {
-					return nil, errors.New("want an int64")
+		DefineCustomSpec(SpecDefinition[specCents, int64]{
+			SpecID: "spec-count",
+			Encode: func(c specCents) (int64, error) { return int64(c), nil },
+			Decode: func(n int64) (specCents, error) { return specCents(n), nil },
+		}),
+		UseSpec(specMoneySpec{}),
+		DefineCustomSpec(SpecDefinition[specPoint, []float64]{
+			SpecID: "spec-point",
+			Encode: func(p specPoint) ([]float64, error) { return []float64{p.x, p.y}, nil },
+			Decode: func(in []float64) (specPoint, error) {
+				if len(in) != 2 {
+					return specPoint{}, errors.New("want [x, y]")
 				}
-				return specCents(n), nil
+				return specPoint{in[0], in[1]}, nil
 			},
 		}),
-		&vendorSpec{},
+		DefineCustomSpec(SpecDefinition[specOrder, specOrderJSON]{
+			SpecID: "spec-order",
+			Encode: func(o specOrder) (specOrderJSON, error) { return specOrderJSON{o.id, o.total, o.tags}, nil },
+			Decode: func(in specOrderJSON) (specOrder, error) { return specOrder{in.ID, in.Total, in.Tags}, nil },
+		}),
+		UseSpec(vendorSpec{}),
 	}
 }
 
@@ -2231,15 +2235,14 @@ func specMultipartPart(key string) string {
 }
 
 // A client chooses the JSON type it sends, so a string field rejects any other
-// type before Decode runs. On v0.10.1 these reached Decode, and an unchecked
-// assertion turned a 400 into a panic.
+// type before Decode runs.
 func TestCustomSpecBody_Kinds_WrongTypeOnStringField(t *testing.T) {
 	const ct = "application/json"
 	type schema struct {
 		Request struct {
 			Body struct {
-				Name  specName  `json:"name" spec:"spec-unchecked"`
-				Alias *specName `json:"alias" spec:"spec-unchecked"`
+				Name  specName  `json:"name" spec:"spec-name"`
+				Alias *specName `json:"alias" spec:"spec-name"`
 			}
 		}
 	}
@@ -2273,8 +2276,8 @@ func TestCustomSpecBody_Kinds_WrongTypeOnStringField(t *testing.T) {
 	})
 }
 
-// Integers above 2^53 don't survive a float64, so a number field is read as its
-// own kind. On v0.10.1 they reached Decode as a float64 and bound the wrong value.
+// Integers above 2^53 don't survive a float64, so a number is read as the spec's
+// own JSON form.
 func TestCustomSpecBody_Kinds_LargeIntegerStaysExact(t *testing.T) {
 	const want = specCents(9007199254740993)
 	type schema struct {
@@ -2293,8 +2296,7 @@ func TestCustomSpecBody_Kinds_LargeIntegerStaysExact(t *testing.T) {
 	assert.Equal(t, want, *s.Request.Body.P)
 }
 
-// A pointer spec field keeps its own kind for everything but the spec read, so a
-// spec on a pointer Body still runs Decode.
+// A spec on a pointer Body runs Decode.
 func TestCustomSpecBody_Kinds_PointerBody(t *testing.T) {
 	type schema struct {
 		Request struct {
@@ -2308,11 +2310,9 @@ func TestCustomSpecBody_Kinds_PointerBody(t *testing.T) {
 	assert.Equal(t, specName("deposit"), *s.Request.Body)
 }
 
-// A client chooses what it sends, so a type assertion that fails inside Decode
-// is a rejected value, wherever the value comes from.
+// A client chooses what a JSON form of any holds, so a type assertion that fails
+// on it inside Decode is a rejected value.
 func TestCustomSpecBody_Kinds_UncheckedDecode(t *testing.T) {
-	const wantMsg = "unexpected value of type"
-
 	t.Run("JSON", func(t *testing.T) {
 		type schema struct {
 			Request struct {
@@ -2333,7 +2333,7 @@ func TestCustomSpecBody_Kinds_UncheckedDecode(t *testing.T) {
 			t.Run(body, func(t *testing.T) {
 				_, err := bindSpecBody[schema](t, "application/json", body)
 				require.Error(t, err)
-				assert.Contains(t, err.Error(), wantMsg)
+				assert.Contains(t, err.Error(), "unexpected value of type")
 			})
 		}
 
@@ -2342,64 +2342,6 @@ func TestCustomSpecBody_Kinds_UncheckedDecode(t *testing.T) {
 		assert.Equal(t, specCents(5), s.Request.Body.Count)
 		require.NotNil(t, s.Request.Body.More)
 		assert.Equal(t, specCents(6), *s.Request.Body.More)
-	})
-
-	t.Run("form and multipart", func(t *testing.T) {
-		type schema struct {
-			Request struct {
-				Body struct {
-					Count specCents `json:"count" spec:"spec-unchecked-count"`
-					N     struct {
-						Count specCents `json:"count" spec:"spec-unchecked-count"`
-					} `json:"n"`
-				}
-			}
-		}
-		for _, key := range []string{"count", "n.count"} {
-			t.Run(key, func(t *testing.T) {
-				_, err := bindSpecBody[schema](t, "application/x-www-form-urlencoded", key+"=x")
-				require.Error(t, err)
-				assert.Contains(t, err.Error(), wantMsg)
-
-				_, err = bindSpecBody[schema](t, "multipart/form-data; boundary=XX", specMultipartPart(key))
-				require.Error(t, err)
-				assert.Contains(t, err.Error(), wantMsg)
-			})
-		}
-	})
-
-	t.Run("path, query and header", func(t *testing.T) {
-		type schema struct {
-			Request struct {
-				Path struct {
-					P specCents `json:"p" spec:"spec-unchecked-count"`
-				}
-				Query struct {
-					Q specCents `json:"q" spec:"spec-unchecked-count"`
-				}
-				Header struct {
-					H specCents `json:"x-h" spec:"spec-unchecked-count"`
-				}
-			}
-		}
-		for name, opts := range map[string]TestOptions{
-			"path":   {Method: "GET", Path: "/t/x"},
-			"query":  {Method: "GET", Path: "/t/x", Query: map[string]string{"q": "x"}},
-			"header": {Method: "GET", Path: "/t/x", Headers: map[string]string{"x-h": "x"}},
-		} {
-			t.Run(name, func(t *testing.T) {
-				m := NewRouter()
-				m.RegisterSpec(specKindSpecs()...)
-				m.Get("/t/:p", RouteOptions{Schema: &schema{}, Handler: func(c Context) error {
-					_, err := ValidateAndBind[schema](c)
-					return err
-				}})
-				resp, err := m.Test(opts)
-				require.NoError(t, err, "must not panic")
-				assert.Equal(t, 400, resp.StatusCode)
-				assert.Contains(t, string(resp.Body), wantMsg)
-			})
-		}
 	})
 
 	t.Run("any other panic is still a server fault", func(t *testing.T) {
@@ -2411,10 +2353,10 @@ func TestCustomSpecBody_Kinds_UncheckedDecode(t *testing.T) {
 			}
 		}
 		m := NewRouter()
-		m.RegisterSpec(DefineCustomSpec(SpecDefinition{
-			SpecID: "spec-boom", Type: "string",
-			Encode: func(val any) (string, error) { return "", nil },
-			Decode: func(val any) (any, error) { panic("boom") },
+		m.RegisterSpec(DefineCustomSpec(SpecDefinition[specName, any]{
+			SpecID: "spec-boom",
+			Encode: func(specName) (any, error) { return nil, nil },
+			Decode: func(any) (specName, error) { panic("boom") },
 		}))
 		_, err := m.Inject(InjectOptions{
 			Method:  "POST",
@@ -2434,24 +2376,25 @@ func TestCustomSpecBody_Kinds_UncheckedDecode(t *testing.T) {
 	})
 }
 
-// specInputSchema has one spec field of type F, to record what Decode receives.
-type specInputSchema[F any] struct {
-	Request struct {
-		Body struct {
-			V F `json:"v" spec:"spec-input"`
+// specDecodeInput returns what Decode receives when a client sends value to a spec
+// whose JSON form is W, or the binding error if Decode doesn't run.
+func specDecodeInput[W any](t *testing.T, value string) any {
+	t.Helper()
+
+	type schema struct {
+		Request struct {
+			Body struct {
+				V specName `json:"v" spec:"spec-input"`
+			}
 		}
 	}
-}
-
-func specDecodeInput[F any](t *testing.T, value string) any {
-	t.Helper()
 
 	var got any
 	m := NewRouter()
-	m.RegisterSpec(DefineCustomSpec(SpecDefinition{
-		SpecID: "spec-input", Type: "string",
-		Encode: func(val any) (string, error) { return "", nil },
-		Decode: func(val any) (any, error) { got = val; return nil, errors.New("recorded") },
+	m.RegisterSpec(DefineCustomSpec(SpecDefinition[specName, W]{
+		SpecID: "spec-input",
+		Encode: func(specName) (W, error) { var w W; return w, nil },
+		Decode: func(val W) (specName, error) { got = val; return "", nil },
 	}))
 
 	_, err := m.Inject(InjectOptions{
@@ -2460,10 +2403,11 @@ func specDecodeInput[F any](t *testing.T, value string) any {
 		Headers: map[string]string{"Content-Type": "application/json"},
 		Body:    strings.NewReader(`{"v":` + value + `}`),
 		Handler: &RouteOptions{
-			Schema: new(specInputSchema[F]),
+			Schema: &schema{},
 			Handler: func(c Context) error {
-				_, bindErr := ValidateAndBind[specInputSchema[F]](c)
-				require.ErrorContains(t, bindErr, "recorded", "Decode must run")
+				if _, bindErr := ValidateAndBind[schema](c); bindErr != nil {
+					got = bindErr.Error()
+				}
 				return nil
 			},
 		},
@@ -2473,57 +2417,668 @@ func specDecodeInput[F any](t *testing.T, value string) any {
 	return got
 }
 
-// What Decode receives is the contract in README.md's spec section. A pointer
-// field counts as the type it points to.
+// Decode receives the spec's JSON form, read as Gofi reads any field of that type.
 func TestCustomSpecBody_Kinds_DecodeInput(t *testing.T) {
+	type code string
+	type small int8
+	at := time.Date(2026, 12, 4, 10, 0, 0, 0, time.UTC)
+	ptr := "abc"
+
 	cases := []struct {
-		field string
+		wire  string
 		read  func(*testing.T, string) any
 		value string
 		want  any
 	}{
-		// A string field gets a string; any other type never reaches Decode.
 		{"string", specDecodeInput[string], `"abc"`, "abc"},
-		{"*string", specDecodeInput[*string], `"abc"`, "abc"},
-
-		// A number or bool field gets its own kind when the value fits it.
+		{"string", specDecodeInput[string], `""`, ""},
+		{"named string", specDecodeInput[code], `"abc"`, code("abc")},
+		{"pointer", specDecodeInput[*string], `"abc"`, &ptr},
 		{"int64", specDecodeInput[int64], `9007199254740993`, int64(9007199254740993)},
-		{"*int64", specDecodeInput[*int64], `9007199254740993`, int64(9007199254740993)},
 		{"uint64", specDecodeInput[uint64], `18446744073709551615`, uint64(18446744073709551615)},
 		{"int8", specDecodeInput[int8], `7`, int8(7)},
+		{"named int8", specDecodeInput[small], `7`, small(7)},
 		{"float64", specDecodeInput[float64], `1.5`, 1.5},
 		{"bool", specDecodeInput[bool], `true`, true},
-		{"*bool", specDecodeInput[*bool], `true`, true},
-
-		// Otherwise it gets the value as sent, so a spec can take text.
-		{"int64", specDecodeInput[int64], `"12.34"`, "12.34"},
-		{"int64", specDecodeInput[int64], `12.34`, 12.34},
-		{"int64", specDecodeInput[int64], `true`, true},
-		{"int64", specDecodeInput[int64], `{"a":1}`, []byte(`{"a":1}`)},
-		{"int8", specDecodeInput[int8], `300`, float64(300)},
-		{"float64", specDecodeInput[float64], `"1.5"`, "1.5"},
-		{"bool", specDecodeInput[bool], `"yes"`, "yes"},
-
-		// Every other field gets the value as sent.
-		{"[16]byte", specDecodeInput[specID], `"abc"`, "abc"},
-		{"[16]byte", specDecodeInput[specID], `12`, float64(12)},
-		{"[16]byte", specDecodeInput[specID], `true`, true},
-		{"[16]byte", specDecodeInput[specID], `{"a":1}`, []byte(`{"a":1}`)},
-		{"[16]byte", specDecodeInput[specID], `[1,2]`, []byte(`[1,2]`)},
-		{"*[16]byte", specDecodeInput[*specID], `"abc"`, "abc"},
-		{"slice", specDecodeInput[specTags], `"a,b"`, "a,b"},
-		{"slice", specDecodeInput[specTags], `["a"]`, []byte(`["a"]`)},
-		{"map", specDecodeInput[specLabels], `"k=v"`, "k=v"},
-		{"map", specDecodeInput[specLabels], `{"a":"b"}`, []byte(`{"a":"b"}`)},
-		{"struct", specDecodeInput[vendorType], `"x"`, "x"},
-		{"struct", specDecodeInput[vendorType], `7`, float64(7)},
-		{"*struct", specDecodeInput[*vendorType], `"x"`, "x"},
+		{"time", specDecodeInput[time.Time], `"2026-12-04T10:00:00Z"`, at},
+		{"bytes", specDecodeInput[[]byte], `"SGk="`, []byte("Hi")},
+		{"json.Number", specDecodeInput[json.Number], `12.50`, json.Number("12.50")},
+		{"raw JSON", specDecodeInput[json.RawMessage], `{"a": 1}`, json.RawMessage(`{"a":1}`)},
+		{"any", specDecodeInput[any], `[1,"x"]`, []any{float64(1), "x"}},
+		{"list", specDecodeInput[[]int], `[1,2]`, []int{1, 2}},
+		{"empty list", specDecodeInput[[]int], `[]`, []int{}},
+		{"fixed array", specDecodeInput[[2]int], `[1,2]`, [2]int{1, 2}},
+		{"map", specDecodeInput[map[string]int], `{"a":1}`, map[string]int{"a": 1}},
+		{"struct", specDecodeInput[specMoneyJSON], `{"amount":5,"currency":"NGN"}`, specMoneyJSON{5, "NGN"}},
+		{"list of structs", specDecodeInput[[]specMoneyJSON], `[{"amount":5,"currency":"NGN"}]`, []specMoneyJSON{{5, "NGN"}}},
 	}
-
 	for _, tc := range cases {
-		t.Run(tc.field+" given "+tc.value, func(t *testing.T) {
+		t.Run(tc.wire+" given "+tc.value, func(t *testing.T) {
 			assert.Equal(t, tc.want, tc.read(t, tc.value))
 		})
+	}
+
+	// Any other JSON type is rejected before Decode runs.
+	rejected := []struct {
+		wire  string
+		read  func(*testing.T, string) any
+		value string
+		want  string
+	}{
+		{"string", specDecodeInput[string], `5`, "value doesn't contain string"},
+		{"int64", specDecodeInput[int64], `"5"`, "value doesn't contain number"},
+		{"int64", specDecodeInput[int64], `1.5`, "unparsed tail"},
+		{"int8", specDecodeInput[int8], `300`, "overflows int8"},
+		{"bool", specDecodeInput[bool], `"yes"`, "value doesn't contain bool"},
+		{"time", specDecodeInput[time.Time], `"soon"`, "cannot parse"},
+		{"bytes", specDecodeInput[[]byte], `"***"`, "illegal base64"},
+		{"list", specDecodeInput[[]int], `"1,2"`, "value doesn't contain array"},
+		{"list", specDecodeInput[[]int], `[1,"x"]`, "value doesn't contain number"},
+		{"list", specDecodeInput[[]int], `[1,null]`, "a null element isn't allowed here"},
+		{"map", specDecodeInput[map[string]int], `[1]`, "value doesn't contain object"},
+		{"struct", specDecodeInput[specMoneyJSON], `"x"`, "expected a JSON object, got string"},
+		{"struct", specDecodeInput[specMoneyJSON], `{"amount":5}`, "value is required at request Body(v.currency)"},
+	}
+	for _, tc := range rejected {
+		t.Run(tc.wire+" rejects "+tc.value, func(t *testing.T) {
+			assert.Contains(t, tc.read(t, tc.value), tc.want)
+		})
+	}
+}
+
+// A spec whose JSON form is an object or a list: its own rules run, and errors name
+// the field inside it.
+func TestCustomSpecBody_ObjectsAndLists(t *testing.T) {
+	const ct = "application/json"
+	const money = `{"amount":1500,"currency":"NGN"}`
+	wantMoney := specMoney{1500, "NGN"}
+
+	type schema struct {
+		Request struct {
+			Body struct {
+				Money specMoney  `json:"money" spec:"spec-money"`
+				Ptr   *specMoney `json:"ptr" spec:"spec-money"`
+				Point specPoint  `json:"point" spec:"spec-point"`
+				Order specOrder  `json:"order" spec:"spec-order"`
+			}
+		}
+	}
+
+	t.Run("binds", func(t *testing.T) {
+		s, err := bindSpecBody[schema](t, ct, `{"money":`+money+`,"ptr":`+money+`,"point":[1.5,2],`+
+			`"order":{"id":"`+specIDHex+`","total":`+money+`,"tags":["`+specIDHex+`"]}}`)
+		require.NoError(t, err)
+		b := s.Request.Body
+		assert.Equal(t, wantMoney, b.Money)
+		require.NotNil(t, b.Ptr)
+		assert.Equal(t, wantMoney, *b.Ptr)
+		assert.Equal(t, specPoint{1.5, 2}, b.Point)
+		assert.Equal(t, specOrder{wantSpecID, wantMoney, []specID{wantSpecID}}, b.Order)
+	})
+
+	t.Run("missing and null stay unset, and Decode doesn't run", func(t *testing.T) {
+		for _, body := range []string{`{}`, `{"money":null,"ptr":null,"point":null,"order":null}`} {
+			s, err := bindSpecBody[schema](t, ct, body)
+			require.NoError(t, err, body)
+			assert.Equal(t, specMoney{}, s.Request.Body.Money)
+			assert.Nil(t, s.Request.Body.Ptr)
+			assert.Equal(t, specPoint{}, s.Request.Body.Point)
+		}
+	})
+
+	for body, want := range map[string]string{
+		`{"money":{"amount":5,"currency":"GBP"}}`:    "value GBP not in allowed options at request Body(money.currency)",
+		`{"money":{"currency":"NGN"}}`:               "value is required at request Body(money.amount)",
+		`{"money":{"amount":13,"currency":"NGN"}}`:   "13 is unlucky at request Body(money)",
+		`{"money":"1500"}`:                           "expected a JSON object, got string at request Body(money)",
+		`{"money":[1]}`:                              "expected a JSON object, got array at request Body(money)",
+		`{"ptr":{"amount":0}}`:                       "at request Body(ptr.amount)",
+		`{"point":[1]}`:                              "want [x, y] at request Body(point)",
+		`{"point":[1,"x"]}`:                          "value doesn't contain number",
+		`{"point":{"x":1}}`:                          "at request Body(point)",
+		`{"order":{"id":"x","total":` + money + `}}`: "want 32 hex digits at request Body(order.id)",
+		`{"order":{"id":"` + specIDHex + `","total":{"amount":5,"currency":"GBP"}}}`:                  "at request Body(order.total.currency)",
+		`{"order":{"id":"` + specIDHex + `","total":` + money + `,"tags":["` + specIDHex + `","x"]}}`: "at request Body(order.tags.1)",
+	} {
+		t.Run("rejects "+body, func(t *testing.T) {
+			_, err := bindSpecBody[schema](t, ct, body)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), want)
+		})
+	}
+
+	t.Run("required", func(t *testing.T) {
+		type required struct {
+			Request struct {
+				Body struct {
+					Money specMoney `json:"money" spec:"spec-money" validate:"required"`
+				}
+			}
+		}
+		for _, body := range []string{`{}`, `{"money":null}`} {
+			_, err := bindSpecBody[required](t, ct, body)
+			require.Error(t, err, body)
+			assert.Contains(t, err.Error(), "value is required at request Body(money)")
+		}
+	})
+
+	t.Run("whole body", func(t *testing.T) {
+		type one struct {
+			Request struct {
+				Body specMoney `spec:"spec-money" validate:"required"`
+			}
+		}
+		s, err := bindSpecBody[one](t, ct, money)
+		require.NoError(t, err)
+		assert.Equal(t, wantMoney, s.Request.Body)
+
+		type list struct {
+			Request struct {
+				Body []specMoney `spec:"spec-money"`
+			}
+		}
+		l, err := bindSpecBody[list](t, ct, `[`+money+`]`)
+		require.NoError(t, err)
+		assert.Equal(t, []specMoney{wantMoney}, l.Request.Body)
+	})
+
+	t.Run("validation only still decodes", func(t *testing.T) {
+		m := NewRouter()
+		m.RegisterSpec(specKindSpecs()...)
+		m.Post("/t", RouteOptions{Schema: &schema{}, Handler: func(c Context) error { return Validate(c) }})
+		for body, want := range map[string]int{`{"money":` + money + `}`: 200, `{"money":{"amount":13,"currency":"NGN"}}`: 400} {
+			resp, err := m.Test(TestOptions{Method: "POST", Path: "/t", Headers: specJSONHeaders, Body: strings.NewReader(body)})
+			require.NoError(t, err)
+			assert.Equal(t, want, resp.StatusCode, body)
+		}
+	})
+
+	t.Run("binding one part of a request skips the rules inside a spec", func(t *testing.T) {
+		type partial struct {
+			Request struct {
+				Query struct {
+					Q string `json:"q"`
+				}
+				Body struct {
+					Money specMoney `json:"money" spec:"spec-money"`
+				}
+			}
+		}
+		var got specMoney
+		m := NewRouter()
+		m.RegisterSpec(specKindSpecs()...)
+		m.Post("/t", RouteOptions{Schema: &partial{}, Handler: func(c Context) error {
+			s, err := ValidateAndBind[partial](c, Query)
+			if err == nil {
+				got = s.Request.Body.Money
+			}
+			return err
+		}})
+		_, err := m.Test(TestOptions{Method: "POST", Path: "/t", Headers: specJSONHeaders, Body: strings.NewReader(`{"money":{"amount":0,"currency":"XYZ"}}`)})
+		require.NoError(t, err)
+		assert.Equal(t, specMoney{0, "XYZ"}, got)
+	})
+}
+
+// A spec is for one value. On a list or map, it reads each item.
+func TestCustomSpecBody_Items(t *testing.T) {
+	const ct = "application/json"
+	const id = `"` + specIDHex + `"`
+	type level uint8 // a list of these is base64 without a spec
+	levels := DefineCustomSpec(SpecDefinition[level, int]{SpecID: "level",
+		Encode: func(l level) (int, error) { return int(l), nil },
+		Decode: func(n int) (level, error) { return level(n), nil }})
+
+	type schema struct {
+		Request struct {
+			Body struct {
+				List   []specID             `json:"list" spec:"spec-id"`
+				Ptrs   []*specID            `json:"ptrs" spec:"spec-id"`
+				PtrTo  *[]specID            `json:"ptr_to" spec:"spec-id"`
+				Array  [2]specID            `json:"array" spec:"spec-id"`
+				Map    map[string]specID    `json:"map" spec:"spec-id"`
+				PtrMap map[string]*specID   `json:"ptr_map" spec:"spec-id"`
+				Nested [][]specID           `json:"nested" spec:"spec-id"`
+				Lists  map[string][]specID  `json:"lists" spec:"spec-id"`
+				Names  []specName           `json:"names" spec:"spec-name"`
+				Counts []specCents          `json:"counts" spec:"spec-count"`
+				Money  []specMoney          `json:"money" spec:"spec-money"`
+				MMoney map[string]specMoney `json:"mmoney" spec:"spec-money"`
+				Points []specPoint          `json:"points" spec:"spec-point"`
+				Tags   specTags             `json:"tags" spec:"spec-tags"`
+				TagSet []specTags           `json:"tag_set" spec:"spec-tags"`
+				Empty  []specID             `json:"empty" spec:"spec-id" default:"[]"`
+				Max    []specID             `json:"max" spec:"spec-id" validate:"max=1"`
+				Scopes []*specName          `json:"scopes" spec:"spec-ptr"`
+			}
+		}
+	}
+
+	t.Run("binds every item", func(t *testing.T) {
+		s, err := bindSpecBody[schema](t, ct, `{"list":[`+id+`,`+id+`],"ptrs":[`+id+`,null],"ptr_to":[`+id+`],"array":[`+id+`,`+id+`],`+
+			`"map":{"a":`+id+`},"ptr_map":{"a":`+id+`,"b":null},"nested":[[`+id+`],[]],"lists":{"a":[`+id+`]},"names":["a"],"counts":[9007199254740993],`+
+			`"money":[{"amount":5,"currency":"NGN"}],"mmoney":{"fee":{"amount":5,"currency":"NGN"}},"points":[[1,2],[3,4]],`+
+			`"tags":"a,b","tag_set":["a,b","c"],"scopes":["x",null]}`)
+		require.NoError(t, err)
+		b := s.Request.Body
+		assert.Equal(t, []specID{wantSpecID, wantSpecID}, b.List)
+		require.Len(t, b.Ptrs, 2)
+		assert.Equal(t, wantSpecID, *b.Ptrs[0])
+		assert.Nil(t, b.Ptrs[1])
+		require.NotNil(t, b.PtrTo)
+		assert.Equal(t, []specID{wantSpecID}, *b.PtrTo)
+		assert.Equal(t, [2]specID{wantSpecID, wantSpecID}, b.Array)
+		assert.Equal(t, map[string]specID{"a": wantSpecID}, b.Map)
+		assert.Equal(t, wantSpecID, *b.PtrMap["a"])
+		assert.Nil(t, b.PtrMap["b"])
+		assert.Equal(t, [][]specID{{wantSpecID}, {}}, b.Nested)
+		assert.Equal(t, map[string][]specID{"a": {wantSpecID}}, b.Lists)
+		assert.Equal(t, []specName{"a"}, b.Names)
+		assert.Equal(t, []specCents{9007199254740993}, b.Counts)
+		assert.Equal(t, []specMoney{{5, "NGN"}}, b.Money)
+		assert.Equal(t, map[string]specMoney{"fee": {5, "NGN"}}, b.MMoney)
+		assert.Equal(t, []specPoint{{1, 2}, {3, 4}}, b.Points)
+		assert.Equal(t, specTags{"a", "b"}, b.Tags, "a spec for a list type reads it as one value")
+		assert.Equal(t, []specTags{{"a", "b"}, {"c"}}, b.TagSet)
+		assert.Equal(t, []specID{}, b.Empty)
+		require.Len(t, b.Scopes, 2)
+		assert.Equal(t, specName("x"), *b.Scopes[0])
+		assert.Nil(t, b.Scopes[1])
+	})
+
+	for body, want := range map[string]string{
+		`{"list":[` + id + `,"x"]}`:        "want 32 hex digits at request Body(list.1)",
+		`{"list":` + id + `}`:              "at request Body(list)",
+		`{"list":[` + id + `,null]}`:       "a null element isn't allowed here; use a pointer element type to accept null at request Body(list.1)",
+		`{"names":["a",null]}`:             "a null element isn't allowed here; use a pointer element type to accept null at request Body(names.1)",
+		`{"money":[null]}`:                 "a null element isn't allowed here; use a pointer element type to accept null at request Body(money.0)",
+		`{"map":{"a":null}}`:               "a null element isn't allowed here; use a pointer element type to accept null at request Body(map.a)",
+		`{"mmoney":{"a":null}}`:            "a null element isn't allowed here; use a pointer element type to accept null at request Body(mmoney.a)",
+		`{"map":{"a":"x"}}`:                "want 32 hex digits at request Body(map.a)",
+		`{"nested":[[],[` + id + `,"x"]]}`: "want 32 hex digits at request Body(nested.1.1)",
+		`{"lists":{"a":["x"]}}`:            "want 32 hex digits at request Body(lists.a.0)",
+		`{"money":[{"amount":5,"currency":"NGN"},{"amount":0,"currency":"NGN"}]}`: "at request Body(money.1.amount)",
+		`{"points":[[1,2],[3]]}`:          "want [x, y] at request Body(points.1)",
+		`{"max":[` + id + `,` + id + `]}`: "maximum limit",
+	} {
+		t.Run("rejects "+body, func(t *testing.T) {
+			_, err := bindSpecBody[schema](t, ct, body)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), want)
+		})
+	}
+
+	t.Run("required rejects an empty list", func(t *testing.T) {
+		type required struct {
+			Request struct {
+				Body struct {
+					IDs []specID `json:"ids" spec:"spec-id" validate:"required"`
+				}
+			}
+		}
+		for _, body := range []string{`{}`, `{"ids":null}`, `{"ids":[]}`} {
+			_, err := bindSpecBody[required](t, ct, body)
+			require.Error(t, err, body)
+		}
+	})
+
+	t.Run("a list of a byte type isn't base64", func(t *testing.T) {
+		type bytes struct {
+			Request struct {
+				Body struct {
+					V []level `json:"v" spec:"level"`
+				}
+			}
+			Ok struct {
+				Body struct {
+					V []level `json:"v" spec:"level"`
+				}
+			}
+		}
+		for ct, body := range map[string]string{ct: `{"v":[1,2]}`, "application/x-www-form-urlencoded": "v=1&v=2"} {
+			m := NewRouter()
+			m.RegisterSpec(levels)
+			m.Post("/t", RouteOptions{Schema: &bytes{}, Handler: func(c Context) error {
+				s, err := ValidateAndBind[bytes](c)
+				if err != nil {
+					return err
+				}
+				s.Ok.Body.V = s.Request.Body.V
+				return c.Send(200, s.Ok)
+			}})
+			resp, err := m.Test(TestOptions{Method: "POST", Path: "/t", Headers: map[string]string{"Content-Type": ct}, Body: strings.NewReader(body)})
+			require.NoError(t, err)
+			assert.Equal(t, `{"v":[1,2]}`, strings.TrimSpace(string(resp.Body)), ct)
+		}
+	})
+}
+
+// A text spec works in every location. An object or list spec is for JSON bodies.
+func TestCustomSpec_Locations(t *testing.T) {
+	type level struct{ n int }
+	type flag string
+	type ratio struct{ r float64 }
+	type deadline struct{ at time.Time }
+	specs := append(specKindSpecs(),
+		DefineCustomSpec(SpecDefinition[level, int64]{SpecID: "level",
+			Encode: func(l level) (int64, error) { return int64(l.n), nil },
+			Decode: func(n int64) (level, error) {
+				if n > 5 {
+					return level{}, errors.New("level must be at most 5")
+				}
+				return level{int(n)}, nil
+			}}),
+		DefineCustomSpec(SpecDefinition[flag, bool]{SpecID: "flag",
+			Encode: func(f flag) (bool, error) { return f == "ON", nil },
+			Decode: func(on bool) (flag, error) {
+				if on {
+					return "ON", nil
+				}
+				return "OFF", nil
+			}}),
+		DefineCustomSpec(SpecDefinition[ratio, float64]{SpecID: "ratio",
+			Encode: func(r ratio) (float64, error) { return r.r, nil },
+			Decode: func(r float64) (ratio, error) { return ratio{r}, nil }}),
+		DefineCustomSpec(SpecDefinition[deadline, time.Time]{SpecID: "deadline",
+			Encode: func(d deadline) (time.Time, error) { return d.at, nil },
+			Decode: func(at time.Time) (deadline, error) { return deadline{at}, nil }}),
+		// A type Gofi knows can have a spec too.
+		DefineCustomSpec(SpecDefinition[time.Time, int64]{SpecID: "unix",
+			Encode: func(at time.Time) (int64, error) { return at.Unix(), nil },
+			Decode: func(n int64) (time.Time, error) { return time.Unix(n, 0).UTC(), nil }}),
+	)
+	at := time.Date(2026, 12, 4, 10, 0, 0, 0, time.UTC)
+
+	type values struct {
+		ID    specID    `json:"id" spec:"spec-id"`
+		PID   *specID   `json:"pid" spec:"spec-id"`
+		Level level     `json:"level" spec:"level"`
+		Flag  flag      `json:"flag" spec:"flag"`
+		Ratio ratio     `json:"ratio" spec:"ratio"`
+		At    deadline  `json:"at" spec:"deadline"`
+		Day   deadline  `json:"day" spec:"deadline" pattern:"2006-01-02"`
+		Unix  time.Time `json:"unix" spec:"unix"`
+	}
+	wantValues := values{
+		ID: wantSpecID, PID: &wantSpecID, Level: level{3}, Flag: "ON", Ratio: ratio{12.5}, At: deadline{at},
+		Day: deadline{time.Date(2026, 12, 4, 0, 0, 0, 0, time.UTC)}, Unix: at,
+	}
+	text := map[string]string{
+		"id": specIDHex, "pid": specIDHex, "level": "3", "flag": "true", "ratio": "12.5",
+		"at": "2026-12-04T10:00:00Z", "day": "2026-12-04", "unix": strconv.FormatInt(at.Unix(), 10),
+	}
+
+	t.Run("path, query and header", func(t *testing.T) {
+		type schema struct {
+			Request struct {
+				Path struct {
+					P specID `json:"p" spec:"spec-id"`
+				}
+				Query  values
+				Header values
+			}
+			Ok struct {
+				Header values
+				Body   string
+			}
+		}
+		var got *schema
+		m := NewRouter()
+		m.RegisterSpec(specs...)
+		m.Get("/t/:p", RouteOptions{Schema: &schema{}, Handler: func(c Context) error {
+			s, err := ValidateAndBind[schema](c)
+			if err != nil {
+				return err
+			}
+			got = s
+			s.Ok.Header = s.Request.Query
+			return c.Send(200, s.Ok)
+		}})
+		resp, err := m.Test(TestOptions{Method: "GET", Path: "/t/" + specIDHex, Query: text, Headers: text})
+		require.NoError(t, err)
+		require.Equal(t, 200, resp.StatusCode, string(resp.Body))
+		assert.Equal(t, wantSpecID, got.Request.Path.P)
+		assert.Equal(t, wantValues, got.Request.Query)
+		assert.Equal(t, wantValues, got.Request.Header)
+		for name, want := range text {
+			assert.Equal(t, want, resp.Header(name), name)
+		}
+
+		for query, want := range map[[2]string]string{
+			{"id", "x"}:                     "want 32 hex digits at request Query(id)",
+			{"level", "9"}:                  "level must be at most 5 at request Query(level)",
+			{"level", "abc"}:                "at request Query(level)",
+			{"flag", "maybe"}:               "at request Query(flag)",
+			{"at", "soon"}:                  "at request Query(at)",
+			{"day", "2026-12-04T10:00:00Z"}: "at request Query(day)",
+		} {
+			resp, err := m.Test(TestOptions{Method: "GET", Path: "/t/" + specIDHex, Query: map[string]string{query[0]: query[1]}})
+			require.NoError(t, err)
+			assert.Equal(t, 400, resp.StatusCode)
+			assert.Contains(t, string(resp.Body), want)
+		}
+	})
+
+	t.Run("JSON body", func(t *testing.T) {
+		type schema struct {
+			Request struct{ Body values }
+			Ok      struct{ Body values }
+		}
+		m := NewRouter()
+		m.RegisterSpec(specs...)
+		var got values
+		m.Post("/t", RouteOptions{Schema: &schema{}, Handler: func(c Context) error {
+			s, err := ValidateAndBind[schema](c)
+			if err != nil {
+				return err
+			}
+			got = s.Request.Body
+			s.Ok.Body = s.Request.Body
+			return c.Send(200, s.Ok)
+		}})
+		body := `{"id":"` + specIDHex + `","pid":"` + specIDHex + `","level":3,"flag":true,"ratio":12.5,"at":"2026-12-04T10:00:00Z","day":"2026-12-04","unix":` + text["unix"] + `}`
+		resp, err := m.Test(TestOptions{Method: "POST", Path: "/t", Headers: specJSONHeaders, Body: strings.NewReader(body)})
+		require.NoError(t, err)
+		assert.Equal(t, wantValues, got)
+		assert.Equal(t, body, strings.TrimSpace(string(resp.Body)))
+	})
+
+	for name, ct := range map[string]string{"form": "application/x-www-form-urlencoded", "multipart": "multipart/form-data; boundary=XX"} {
+		send := func(pairs ...string) string {
+			if name == "form" {
+				return strings.Join(pairs, "&")
+			}
+			var b strings.Builder
+			for _, pair := range pairs {
+				k, v, _ := strings.Cut(pair, "=")
+				b.WriteString("--XX\r\nContent-Disposition: form-data; name=\"" + k + "\"\r\n\r\n" + v + "\r\n")
+			}
+			return b.String() + "--XX--\r\n"
+		}
+		t.Run(name, func(t *testing.T) {
+			type schema struct {
+				Request struct {
+					Body struct {
+						values
+						IDs    []specID  `json:"ids" spec:"spec-id"`
+						Levels []level   `json:"levels" spec:"level"`
+						PIDs   []*specID `json:"pids" spec:"spec-id"`
+						N      struct {
+							Levels []level `json:"levels" spec:"level"`
+						} `json:"n"`
+					}
+				}
+			}
+			var got *schema
+			m := NewRouter()
+			m.RegisterSpec(specs...)
+			m.Post("/t", RouteOptions{Schema: &schema{}, Handler: func(c Context) error {
+				s, err := ValidateAndBind[schema](c)
+				got = s
+				return err
+			}})
+			pairs := []string{"ids=" + specIDHex, "ids=" + specIDHex, "levels=1", "levels=2", "pids=" + specIDHex, "n.levels=4"}
+			for k, v := range text {
+				pairs = append(pairs, k+"="+v)
+			}
+			resp, err := m.Test(TestOptions{Method: "POST", Path: "/t", Headers: map[string]string{"Content-Type": ct}, Body: strings.NewReader(send(pairs...))})
+			require.NoError(t, err)
+			require.Equal(t, 200, resp.StatusCode, string(resp.Body))
+			b := got.Request.Body
+			assert.Equal(t, wantValues, b.values)
+			assert.Equal(t, []specID{wantSpecID, wantSpecID}, b.IDs)
+			assert.Equal(t, []level{{1}, {2}}, b.Levels)
+			require.Len(t, b.PIDs, 1)
+			assert.Equal(t, wantSpecID, *b.PIDs[0])
+			assert.Equal(t, []level{{4}}, b.N.Levels)
+
+			resp, err = m.Test(TestOptions{Method: "POST", Path: "/t", Headers: map[string]string{"Content-Type": ct}, Body: strings.NewReader(send("levels=1", "levels=9"))})
+			require.NoError(t, err)
+			assert.Equal(t, 400, resp.StatusCode)
+			assert.Contains(t, string(resp.Body), "level must be at most 5 at request Body(levels.1)")
+		})
+
+		t.Run(name+" can't send an object or list spec", func(t *testing.T) {
+			type schema struct {
+				Request struct {
+					Body struct {
+						Money  specMoney            `json:"money" spec:"spec-money"`
+						Ptr    *specMoney           `json:"ptr" spec:"spec-money"`
+						Point  specPoint            `json:"point" spec:"spec-point"`
+						List   []specMoney          `json:"list" spec:"spec-money"`
+						Map    map[string]specMoney `json:"map" spec:"spec-money"`
+						Nested struct {
+							Money specMoney `json:"money" spec:"spec-money"`
+						} `json:"nested"`
+					}
+				}
+			}
+			for _, pair := range []string{
+				"money=5", "money.amount=5", "ptr=5", "ptr.amount=5", "point=1", "point.0=1", "list=5", "list.0.amount=5",
+				"map=5", "map.a.amount=5", "nested.money=5", "nested.money.amount=5",
+			} {
+				_, err := bindSpecBody[schema](t, ct, send(pair))
+				require.Error(t, err, pair)
+				assert.Contains(t, err.Error(), "this field can't be sent as a form value; send a JSON body", pair)
+			}
+			_, err := bindSpecBody[schema](t, ct, send("other=1"))
+			require.NoError(t, err, "a field that wasn't sent is fine")
+		})
+	}
+}
+
+type specPayment interface{ kind() string }
+
+type (
+	specCard        struct{ last4 string }
+	specBank        struct{ account string }
+	specPaymentJSON struct {
+		Type    string `json:"type" validate:"required,oneof=card bank"`
+		Last4   string `json:"last4,omitempty"`
+		Account string `json:"account,omitempty"`
+	}
+)
+
+func (specCard) kind() string  { return "card" }
+func (*specBank) kind() string { return "bank" }
+
+// A spec's type can be an interface, or the same type as its JSON form.
+func TestCustomSpec_InterfaceAndSameType(t *testing.T) {
+	type address struct {
+		City string `json:"city" validate:"required"`
+	}
+	specs := []CustomSpec{
+		DefineCustomSpec(SpecDefinition[specPayment, specPaymentJSON]{SpecID: "payment",
+			Encode: func(p specPayment) (specPaymentJSON, error) {
+				switch p := p.(type) {
+				case specCard:
+					return specPaymentJSON{Type: "card", Last4: p.last4}, nil
+				case *specBank:
+					return specPaymentJSON{Type: "bank", Account: p.account}, nil
+				}
+				return specPaymentJSON{}, errors.New("unknown payment")
+			},
+			Decode: func(in specPaymentJSON) (specPayment, error) {
+				if in.Type == "card" {
+					return specCard{in.Last4}, nil
+				}
+				return &specBank{in.Account}, nil
+			}}),
+		DefineCustomSpec(SpecDefinition[address, address]{SpecID: "address",
+			Encode: func(a address) (address, error) { return a, nil },
+			Decode: func(a address) (address, error) { a.City = strings.ToUpper(a.City); return a, nil }}),
+	}
+	type body struct {
+		P  specPayment   `json:"p" spec:"payment"`
+		L  []specPayment `json:"l" spec:"payment"`
+		PP *specPayment  `json:"pp" spec:"payment"`
+		A  address       `json:"a" spec:"address"`
+	}
+	type schema struct {
+		Request struct{ Body body }
+		Ok      struct{ Body body }
+	}
+	m := NewRouter()
+	m.RegisterSpec(specs...)
+	var got body
+	m.Post("/t", RouteOptions{Schema: &schema{}, Handler: func(c Context) error {
+		s, err := ValidateAndBind[schema](c)
+		if err != nil {
+			return err
+		}
+		got = s.Request.Body
+		s.Ok.Body = s.Request.Body
+		return c.Send(200, s.Ok)
+	}})
+	call := func(body string) (int, string) {
+		resp, err := m.Test(TestOptions{Method: "POST", Path: "/t", Headers: specJSONHeaders, Body: strings.NewReader(body)})
+		require.NoError(t, err)
+		return resp.StatusCode, strings.TrimSpace(string(resp.Body))
+	}
+
+	code, out := call(`{"p":{"type":"card","last4":"4242"},"l":[{"type":"bank","account":"01"}],"pp":{"type":"bank","account":"02"},"a":{"city":"lagos"}}`)
+	require.Equal(t, 200, code, out)
+	assert.Equal(t, specCard{"4242"}, got.P)
+	assert.Equal(t, []specPayment{&specBank{"01"}}, got.L)
+	assert.Equal(t, &specBank{"02"}, *got.PP)
+	assert.Equal(t, `{"p":{"type":"card","last4":"4242"},"l":[{"type":"bank","account":"01"}],"pp":{"type":"bank","account":"02"},"a":{"city":"LAGOS"}}`, out)
+
+	code, out = call(`{"a":{"city":"lagos"}}`)
+	assert.Equal(t, 200, code)
+	assert.Equal(t, `{"p":null,"l":[],"pp":null,"a":{"city":"LAGOS"}}`, out)
+
+	code, out = call(`{"p":{"type":"cash"}}`)
+	assert.Equal(t, 400, code)
+	assert.Contains(t, out, "request Body(p.type)")
+
+	code, out = call(`{"l":[null]}`)
+	assert.Equal(t, 400, code)
+	assert.Contains(t, out, "request Body(l.0)")
+}
+
+// Each request owns the value its default decodes to.
+func TestCustomSpecBody_DefaultIsNotShared(t *testing.T) {
+	type schema struct {
+		Request struct {
+			Body struct {
+				Labels specLabels `json:"labels" spec:"spec-labels" default:"k=v"`
+			}
+		}
+	}
+	m := NewRouter()
+	m.RegisterSpec(specKindSpecs()...)
+	m.Post("/t", RouteOptions{Schema: &schema{}, Handler: func(c Context) error {
+		s, err := ValidateAndBind[schema](c)
+		if err != nil {
+			return err
+		}
+		assert.Equal(t, specLabels{"k": "v"}, s.Request.Body.Labels)
+		s.Request.Body.Labels["k"] = "changed"
+		return nil
+	}})
+	for range 2 {
+		_, err := m.Test(TestOptions{Method: "POST", Path: "/t", Headers: specJSONHeaders, Body: strings.NewReader(`{}`)})
+		require.NoError(t, err)
 	}
 }
 
@@ -2593,19 +3148,6 @@ func TestCustomSpecBody_RulesOnNamedValues(t *testing.T) {
 		_, err = bindSpecBody[schema](t, ct, `{"v":"nope"}`)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "invalid email value")
-	})
-
-	t.Run("a plain field whose Decode returns a named value", func(t *testing.T) {
-		type schema struct {
-			Request struct {
-				Body struct {
-					V string `json:"v" spec:"spec-name" validate:"min=3"`
-				}
-			}
-		}
-		s, err := bindSpecBody[schema](t, ct, `{"v":"abc"}`)
-		require.NoError(t, err)
-		assert.Equal(t, "abc", s.Request.Body.V)
 	})
 
 	t.Run("a pointer field", func(t *testing.T) {
@@ -2758,14 +3300,14 @@ func TestCustomSpecBody_Default(t *testing.T) {
 	})
 }
 
-// A Decode that returns nil, nil found no value: the field stays unset, and only
-// required and present can reject it.
+// A Decode that returns a nil pointer found no value: the field stays unset, and
+// only required and present can reject it.
 func TestCustomSpec_DecodeReturnsNil(t *testing.T) {
 	type bodySchema struct {
 		Request struct {
 			Body struct {
 				P *specName `json:"p" spec:"spec-none" validate:"min=3"`
-				V specName  `json:"v" spec:"spec-none"`
+				V *specName `json:"v" spec:"spec-none"`
 			}
 		}
 	}
@@ -2791,7 +3333,7 @@ func TestCustomSpec_DecodeReturnsNil(t *testing.T) {
 			require.NoError(t, err)
 			require.NotNil(t, s)
 			assert.Nil(t, s.Request.Body.P)
-			assert.Equal(t, specName(""), s.Request.Body.V)
+			assert.Nil(t, s.Request.Body.V)
 		})
 	}
 
@@ -2828,7 +3370,7 @@ func TestCustomSpec_DecodeReturnsNil(t *testing.T) {
 			Request struct {
 				Query struct {
 					P *specName `json:"p" spec:"spec-none" validate:"min=3"`
-					V specName  `json:"v" spec:"spec-none"`
+					V *specName `json:"v" spec:"spec-none"`
 				}
 			}
 		}
@@ -2836,7 +3378,7 @@ func TestCustomSpec_DecodeReturnsNil(t *testing.T) {
 		require.NoError(t, err)
 		require.NotNil(t, s)
 		assert.Nil(t, s.Request.Query.P)
-		assert.Equal(t, specName(""), s.Request.Query.V)
+		assert.Nil(t, s.Request.Query.V)
 	})
 
 	t.Run("header", func(t *testing.T) {
@@ -2865,184 +3407,6 @@ func TestCustomSpec_DecodeReturnsNil(t *testing.T) {
 		require.NoError(t, err)
 		assert.Nil(t, s)
 		assert.Equal(t, 400, resp.StatusCode)
-	})
-}
-
-// A param that can't be stored in its field is the schema's fault, not the
-// client's: a 500 that shows no internal type names, and the handler doesn't run.
-func TestParamBind_FailureIsAServerFault(t *testing.T) {
-	assertServerFault := func(t *testing.T, resp *InjectResponse, bound bool) {
-		t.Helper()
-		assert.False(t, bound, "the handler must not run")
-		assert.Equal(t, 500, resp.StatusCode)
-		assert.NotContains(t, string(resp.Body), "convert")
-		assert.NotContains(t, string(resp.Body), "specID")
-	}
-
-	t.Run("path", func(t *testing.T) {
-		type schema struct {
-			Request struct {
-				Path struct {
-					P string `json:"p" spec:"spec-wrong-id" validate:"required"`
-				}
-			}
-		}
-		s, resp, err := specRouteCall[schema](t, TestOptions{})
-		require.NoError(t, err)
-		assertServerFault(t, resp, s != nil)
-	})
-
-	t.Run("query", func(t *testing.T) {
-		type schema struct {
-			Request struct {
-				Query struct {
-					V string `json:"v" spec:"spec-wrong-id" validate:"required"`
-				}
-			}
-		}
-		s, resp, err := specRouteCall[schema](t, TestOptions{Query: map[string]string{"v": "x"}})
-		require.NoError(t, err)
-		assertServerFault(t, resp, s != nil)
-	})
-
-	t.Run("header", func(t *testing.T) {
-		type schema struct {
-			Request struct {
-				Header struct {
-					V string `json:"x-v" spec:"spec-wrong-id" validate:"required"`
-				}
-			}
-		}
-		s, resp, err := specRouteCall[schema](t, TestOptions{Headers: map[string]string{"x-v": "x"}})
-		require.NoError(t, err)
-		assertServerFault(t, resp, s != nil)
-	})
-
-	// Errors in one location are joined, and the first validation error sets the
-	// status. A bind failure must not become a 400 that carries its message.
-	t.Run("alongside a validation error", func(t *testing.T) {
-		type schema struct {
-			Request struct {
-				Query struct {
-					A string `json:"a" validate:"required"`
-					B string `json:"b" spec:"spec-wrong-id"`
-					C string `json:"c" validate:"required"`
-				}
-			}
-		}
-		for range 20 {
-			s, resp, err := specRouteCall[schema](t, TestOptions{Query: map[string]string{"b": "x"}})
-			require.NoError(t, err)
-			assertServerFault(t, resp, s != nil)
-		}
-	})
-
-	t.Run("a conversion that would change the value is refused", func(t *testing.T) {
-		type toInt struct {
-			Request struct {
-				Query struct {
-					V int `json:"v" spec:"spec-wrong-float" validate:"required"`
-				}
-			}
-		}
-		s, resp, err := specRouteCall[toInt](t, TestOptions{Query: map[string]string{"v": "x"}})
-		require.NoError(t, err)
-		assert.Equal(t, 500, resp.StatusCode)
-		assert.Nil(t, s)
-
-		type toString struct {
-			Request struct {
-				Query struct {
-					V string `json:"v" spec:"spec-wrong-rune" validate:"required"`
-				}
-			}
-		}
-		s2, resp, err := specRouteCall[toString](t, TestOptions{Query: map[string]string{"v": "x"}})
-		require.NoError(t, err)
-		assert.Equal(t, 500, resp.StatusCode)
-		assert.Nil(t, s2)
-
-		// JSON bodies refuse it too; they report it as a request error.
-		type inBody struct {
-			Request struct {
-				Body struct {
-					V string `json:"v" spec:"spec-wrong-rune"`
-				}
-			}
-		}
-		_, err = bindSpecBody[inBody](t, "application/json", `{"v":"x"}`)
-		require.Error(t, err)
-	})
-
-	// Form and multipart report it as a request error too, and never bind.
-	t.Run("form and multipart refuse it as well", func(t *testing.T) {
-		type toInt struct {
-			Request struct {
-				Body struct {
-					V int `json:"v" spec:"spec-wrong-float"`
-				}
-			}
-		}
-		type toString struct {
-			Request struct {
-				Body struct {
-					V string `json:"v" spec:"spec-wrong-rune"`
-				}
-			}
-		}
-		const multipartCT = "multipart/form-data; boundary=XX"
-		for name, tc := range map[string]struct{ ct, body string }{
-			"form":      {"application/x-www-form-urlencoded", "v=x"},
-			"multipart": {multipartCT, "--XX\r\nContent-Disposition: form-data; name=\"v\"\r\n\r\nx\r\n--XX--\r\n"},
-		} {
-			t.Run(name, func(t *testing.T) {
-				_, err := bindSpecBody[toInt](t, tc.ct, tc.body)
-				require.Error(t, err)
-				assert.Contains(t, err.Error(), "not a whole number")
-
-				_, err = bindSpecBody[toString](t, tc.ct, tc.body)
-				require.Error(t, err)
-				assert.Contains(t, err.Error(), "cannot convert")
-			})
-		}
-	})
-
-	t.Run("conversions that keep the value still bind", func(t *testing.T) {
-		type schema struct {
-			Request struct {
-				Query struct {
-					Named specName  `json:"named" spec:"spec-plain"`
-					Ptr   *specName `json:"ptr" spec:"spec-plain"`
-					ID    specID    `json:"id" spec:"spec-raw-id"`
-					Tags  specTags  `json:"tags" spec:"spec-raw-tags"`
-				}
-			}
-		}
-		m := NewRouter()
-		m.RegisterSpec(
-			DefineCustomSpec(SpecDefinition{SpecID: "spec-plain", Type: "string",
-				Encode: func(val any) (string, error) { return "", nil },
-				Decode: func(val any) (any, error) { return val, nil }}),
-			DefineCustomSpec(SpecDefinition{SpecID: "spec-raw-id", Type: "string",
-				Encode: func(val any) (string, error) { return "", nil },
-				Decode: func(val any) (any, error) { return [16]byte{9}, nil }}),
-			DefineCustomSpec(SpecDefinition{SpecID: "spec-raw-tags", Type: "string",
-				Encode: func(val any) (string, error) { return "", nil },
-				Decode: func(val any) (any, error) { return []string{val.(string)}, nil }}),
-		)
-		var bound *schema
-		m.Get("/t", RouteOptions{Schema: &schema{}, Handler: func(c Context) error {
-			s, err := ValidateAndBind[schema](c)
-			bound = s
-			return err
-		}})
-		_, err := m.Test(TestOptions{Method: "GET", Path: "/t", Query: map[string]string{"named": "a", "ptr": "b", "id": "c", "tags": "d"}})
-		require.NoError(t, err)
-		require.NotNil(t, bound)
-		assert.Equal(t, specName("a"), bound.Request.Query.Named)
-		assert.Equal(t, specName("b"), *bound.Request.Query.Ptr)
-		assert.Equal(t, specID{9}, bound.Request.Query.ID)
-		assert.Equal(t, specTags{"d"}, bound.Request.Query.Tags)
 	})
 }
 
@@ -3079,7 +3443,7 @@ func TestCustomSpec_AssertionNotOnInputIsAServerFault(t *testing.T) {
 		type schema struct {
 			Request struct {
 				Path struct {
-					P string `json:"p" spec:"spec-bug"`
+					P specName `json:"p" spec:"spec-bug"`
 				}
 			}
 		}
@@ -3091,7 +3455,7 @@ func TestCustomSpec_AssertionNotOnInputIsAServerFault(t *testing.T) {
 		type schema struct {
 			Request struct {
 				Query struct {
-					V string `json:"v" spec:"spec-bug"`
+					V specName `json:"v" spec:"spec-bug"`
 				}
 			}
 		}
@@ -3103,7 +3467,7 @@ func TestCustomSpec_AssertionNotOnInputIsAServerFault(t *testing.T) {
 		type schema struct {
 			Request struct {
 				Header struct {
-					V string `json:"x-v" spec:"spec-bug"`
+					V specName `json:"x-v" spec:"spec-bug"`
 				}
 			}
 		}
@@ -4506,58 +4870,6 @@ func TestOrdinarySlice_StillEncodes(t *testing.T) {
 // instead of silently swallowed (see §10 of improvements.md).
 // =============================================================================
 
-// badStringSpec is a custom spec whose Decode always returns a struct{},
-// which cannot be SafeConvert'd into a string field, triggering the
-// decodeFieldValue error path (site 2 — custom-spec branch).
-type badStringSpec struct{}
-
-func (b *badStringSpec) SpecID() string { return "badstring" }
-func (b *badStringSpec) Type() string   { return "string" }
-func (b *badStringSpec) Format() string { return "string" }
-func (b *badStringSpec) Decode(val any) (any, error) {
-	return struct{}{}, nil // struct → string is not convertible
-}
-func (b *badStringSpec) Encode(val any) (string, error) {
-	return fmt.Sprintf("%v", val), nil
-}
-
-// TestDecodeFailure_ScalarTypeMismatch verifies that a scalar field whose
-// value passes GetNodeByKind but fails SafeConvert in decodeFieldValue
-// now returns a RequestErr (site 5 — default scalar branch).
-// We use a custom spec that returns a non-convertible type to trigger the path.
-func TestDecodeFailure_ScalarTypeMismatch(t *testing.T) {
-	// badSpec returns an int regardless of input, which cannot be SafeConvert'd
-	// into a string field — triggering the decodeFieldValue error path.
-	badSpec := &badStringSpec{}
-
-	type testSchema struct {
-		Request struct {
-			Body struct {
-				Value string `json:"value" spec:"badstring" validate:"required"`
-			} `validate:"required"`
-		}
-	}
-
-	m := NewRouter()
-	m.RegisterSpec(badSpec)
-	rec, err := m.Inject(InjectOptions{
-		Path:   "/test",
-		Method: "POST",
-		Body:   utils.TryAsReader(map[string]any{"value": "anything"}),
-		Handler: &RouteOptions{
-			Schema: &testSchema{},
-			Handler: func(c Context) error {
-				_, err := ValidateAndBind[testSchema](c)
-				return err
-			},
-		},
-	})
-	assert.Nil(t, err)
-	body := string(rec.Body)
-	assert.Contains(t, body, "value", "error response should mention the failing field")
-	assert.Contains(t, body, "error", "error response should be an error JSON")
-}
-
 // TestDecodeFailure_TimeNonRFC3339 verifies that a time.Time field receiving a
 // non-RFC3339 string now returns a RequestErr (site 1 — TimeObjectFormat branch).
 func TestDecodeFailure_TimeNonRFC3339(t *testing.T) {
@@ -4648,12 +4960,9 @@ func TestDecodeFailure_InterfaceField(t *testing.T) {
 	assert.Equal(t, 200, rec.StatusCode)
 }
 
-// TestDecodeFailure_CustomSpecDecode verifies that a custom-spec field whose
-// spec.Decode succeeds but the result fails to bind via decodeFieldValue
-// now returns an error (site 2 — custom-spec branch).
+// TestDecodeFailure_CustomSpecDecode verifies that a custom-spec field binds what
+// Decode returns.
 func TestDecodeFailure_CustomSpecDecode(t *testing.T) {
-	// Use the existing vendorSpec which succeeds on string input.
-	// The decoded value (vendorType) should bind correctly.
 	type testSchema struct {
 		Request struct {
 			Body struct {
@@ -4663,7 +4972,7 @@ func TestDecodeFailure_CustomSpecDecode(t *testing.T) {
 	}
 
 	m := NewRouter()
-	m.RegisterSpec(&vendorSpec{})
+	m.RegisterSpec(UseSpec(vendorSpec{}))
 	rec, err := m.Inject(InjectOptions{
 		Path:   "/test",
 		Method: "POST",
@@ -5591,12 +5900,12 @@ type frStructSpec struct{ X string }
 func frSpecRouter() Router {
 	r := NewRouter()
 	r.RegisterSpec(
-		DefineCustomSpec(SpecDefinition{SpecID: "st", Type: "string",
-			Encode: func(v any) (string, error) { return v.(frStructSpec).X, nil },
-			Decode: func(v any) (any, error) { s, _ := v.(string); return frStructSpec{X: s}, nil }}),
-		DefineCustomSpec(SpecDefinition{SpecID: "num", Type: "integer",
-			Encode: func(v any) (string, error) { return fmt.Sprint(v), nil },
-			Decode: func(v any) (any, error) { return v, nil }}),
+		DefineCustomSpec(SpecDefinition[frStructSpec, string]{SpecID: "st",
+			Encode: func(v frStructSpec) (string, error) { return v.X, nil },
+			Decode: func(s string) (frStructSpec, error) { return frStructSpec{X: s}, nil }}),
+		DefineCustomSpec(SpecDefinition[int, int]{SpecID: "num",
+			Encode: func(n int) (int, error) { return n, nil },
+			Decode: func(n int) (int, error) { return n, nil }}),
 	)
 	return r
 }

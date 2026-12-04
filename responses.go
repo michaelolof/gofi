@@ -146,7 +146,7 @@ func (c *context) validateAndEncodeHeaders(rules ruleDefMap, headers reflect.Val
 		hv := hf.Interface()
 		// A pointer writes the value it points to, and a nil one writes nothing.
 		if hf.Kind() == reflect.Pointer && val.format != utils.TimeObjectFormat {
-			if _, isSpec := c.serverOpts.customSpecs.Find(string(val.format)); !isSpec {
+			if val.spec == nil {
 				if hf.IsNil() {
 					if val.defVal == nil {
 						if val.required && !c.headerAlreadyWritten(key) {
@@ -170,10 +170,10 @@ func (c *context) validateAndEncodeHeaders(rules ruleDefMap, headers reflect.Val
 			return c.setSchemaHeader(key, val)
 		}
 
-		if spec, ok := c.serverOpts.customSpecs.Find(string(val.format)); ok {
-			sv := specHeaderValue(hf, val)
+		if val.spec != nil {
+			sv, ok := specHeaderValue(hf, val)
 			// A nil pointer has no value to encode, the same as a missing field.
-			if !sv.IsValid() {
+			if !ok {
 				if val.required && !c.headerAlreadyWritten(key) {
 					if err := runValidation(nil, ResponseErr, schemaHeaders, key, val.rules); err != nil {
 						return err
@@ -182,7 +182,7 @@ func (c *context) validateAndEncodeHeaders(rules ruleDefMap, headers reflect.Val
 				continue
 			}
 
-			v, err := spec.Encode(sv.Interface())
+			v, err := val.encodeSpecText(sv)
 			if err != nil {
 				return newErrReport(ResponseErr, schemaHeaders, key, "typeMismatch", err)
 			}
@@ -429,19 +429,12 @@ func (c *context) validateAndEncodeCookie(rules ruleDefMap, cookies reflect.Valu
 }
 
 // specHeaderValue returns what a custom spec encodes for a response header field:
-// the field or its default if it is empty, with a pointer replaced by the value it
-// points to. It returns an invalid Value for a nil pointer.
-func specHeaderValue(field reflect.Value, rule *RuleDef) reflect.Value {
+// the field, or its default if it is empty. It reports false if there is no value.
+func specHeaderValue(field reflect.Value, rule *RuleDef) (any, bool) {
 	if rule.defStr != "" && isEmptyJSONValue(field) {
 		if def := rule.defaultValue(field.Type()); def.IsValid() {
 			field = def
 		}
 	}
-	for field.Kind() == reflect.Pointer {
-		if field.IsNil() {
-			return reflect.Value{}
-		}
-		field = field.Elem()
-	}
-	return field
+	return rule.specValue(field)
 }

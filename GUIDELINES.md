@@ -304,55 +304,79 @@ type ErrBody struct {
 
 ### Custom specs
 
-A spec tells Gofi how to read and write a type it doesn't know, such as an ID
-type. It lives with the shared schemas:
+A spec tells Gofi how to read and write a type it doesn't know. It names two
+types: the one handlers use, and its JSON form. `Decode` and `Encode` convert
+between them, and Gofi reads, validates, writes and documents the JSON form.
+Specs live with the shared schemas:
 
 ```go
 // ProjectID identifies a project. A malformed ID never reaches a handler.
 type ProjectID string
 
-// ProjectIDSpec reads and writes a ProjectID. server.New registers it before
-// the routes that use it.
-var ProjectIDSpec = gofi.DefineCustomSpec(gofi.SpecDefinition{
+// ProjectIDSpec reads and writes a ProjectID as text. server.New registers it
+// before the routes that use it.
+var ProjectIDSpec = gofi.DefineCustomSpec(gofi.SpecDefinition[ProjectID, string]{
 	SpecID: "project-id",
-	Type:   "string",
-	Encode: func(val any) (string, error) {
-		id, ok := val.(ProjectID)
-		if !ok {
-			return "", errors.New("project-id spec expects a ProjectID")
+	Encode: func(id ProjectID) (string, error) { return string(id), nil },
+	Decode: func(text string) (ProjectID, error) {
+		if !strings.HasPrefix(text, "prj_") {
+			return "", errors.New("project ID must start with prj_")
 		}
-		return string(id), nil
-	},
-	Decode: func(val any) (any, error) {
-		s, ok := val.(string)
-		if !ok || !strings.HasPrefix(s, "prj_") {
-			return nil, errors.New("project ID must start with prj_")
-		}
-		return ProjectID(s), nil
+		return ProjectID(text), nil
 	},
 })
 ```
 
-A field names it in its `spec` tag:
+The JSON form can be an object or a list, so a handler can use a domain type
+that the API shows differently:
 
 ```go
-			ProjectID schemas.ProjectID `json:"project_id" validate:"required" spec:"project-id" example:"prj_01J9Z3"`
+// MoneyJSON is what clients send and receive for a domain.Money.
+type MoneyJSON struct {
+	Amount   int64  `json:"amount" validate:"required,min=1" description:"Minor units, such as cents." example:"150000"`
+	Currency string `json:"currency" validate:"required,oneof=NGN USD"`
+}
+
+// MoneySpec reads and writes a domain.Money as an object.
+var MoneySpec = gofi.DefineCustomSpec(gofi.SpecDefinition[domain.Money, MoneyJSON]{
+	SpecID: "money",
+	Encode: func(m domain.Money) (MoneyJSON, error) {
+		return MoneyJSON{Amount: m.Minor, Currency: m.Currency}, nil
+	},
+	Decode: func(in MoneyJSON) (domain.Money, error) {
+		return domain.Money{Minor: in.Amount, Currency: in.Currency}, nil
+	},
+})
 ```
 
-- **SPEC-1 (SHOULD)** Use a spec for a vendor or ID type that needs its own
-  wire format.
+A field names the spec in its `spec` tag. On a list or map the spec reads each
+item:
+
+```go
+			Budget     *domain.Money       `json:"budget" spec:"money" description:"What the project may spend. Leave it out for no limit."`
+			RelatedIDs []schemas.ProjectID `json:"related_ids" validate:"max=20" spec:"project-id" description:"Projects this one depends on."`
+```
+
+- **SPEC-1 (SHOULD)** Use a spec for a vendor, ID or domain type whose JSON form
+  differs from its Go form.
 - **SPEC-2 (MUST)** Register specs with `RegisterSpec` before the routes that
-  use them. An unknown `spec` tag panics when the route is registered, and so
-  does a `spec` tag on a cookie field.
-- **SPEC-3 (MUST)** `Decode` checks the type of its input and returns the
-  field's type. It receives a `string` from a path, query, header, form or
-  multipart field. From a JSON body it receives the JSON value; the
-  [README](README.md#custom-typesspecs) lists the types. Its error text reaches
-  the client, so keep internal detail out of it.
-- **SPEC-4 (MUST)** `Encode` returns text. It receives the field's value, or
-  the value a pointer field points to. A spec with `Type` `integer`, `number` or
-  `boolean` returns the value as that text, and Gofi writes it unquoted. Text
-  that isn't that type fails the response with a 500.
+  use them. A `spec` tag panics when the route is registered if the spec is
+  unknown, if the field doesn't hold the spec's type, or if the field is a
+  cookie.
+- **SPEC-3 (MUST)** Put rules about the JSON form on its own fields, and checks
+  that need code in `Decode`. Gofi checks the JSON type first, so `Decode` gets
+  a valid value. Its error text reaches the client, so keep internal detail out
+  of it.
+- **SPEC-4 (MUST)** In a path, query or header, use only a spec whose JSON form
+  is a string, number, bool or `time.Time`. Any other panics when the route is
+  registered, and a form or multipart body that sends one gets a 400. A JSON
+  body takes any spec.
+- **SPEC-5 (SHOULD)** Use a pointer, such as `*domain.Money`, for an optional
+  value whose JSON form has `required` fields. A response with the zero value
+  fails those rules with a 500; a nil pointer is written as `null`.
+
+The [README](README.md#custom-typesspecs) lists every JSON form and what
+`Decode` and `Encode` can rely on.
 
 ---
 
@@ -675,7 +699,7 @@ func New(args Args) (*Server, error) {
 		IdleTimeout:    60 * time.Second,
 		MaxConnections: 5000,
 	})
-	r.RegisterSpec(schemas.ProjectIDSpec)
+	r.RegisterSpec(schemas.ProjectIDSpec, schemas.MoneySpec)
 	deps.Register(r, args.Deps)
 
 	r.Use(gofimw.Recover())
