@@ -50,6 +50,10 @@ func (e *errReport) Rule() string {
 	return e.rule
 }
 
+func (e *errReport) Unwrap() error {
+	return e.err
+}
+
 func newErrReport(typ errorType, schema schemaField, schemaValue string, rule string, err error) *errReport {
 	return &errReport{
 		typ:         typ,
