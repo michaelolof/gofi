@@ -1,6 +1,7 @@
 package gofi
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -1040,5 +1041,70 @@ func TestRouter_NotFoundMiddlewareSeesNoStaleParams(t *testing.T) {
 	}
 	if seen != "" {
 		t.Errorf("middleware on a 404 saw id=%q, want empty", seen)
+	}
+}
+
+// Audit API-10: a catch-all needs a '/' before it, and saying so is a
+// registration panic with that message rather than an index out of range.
+func TestAuditCatchAllWithoutSlashPanics(t *testing.T) {
+	for _, paths := range [][]string{{"*x"}, {"/a", "/a*x"}, {"/ab", "/a*x"}, {"/", "*x"}} {
+		msg := func() (msg string) {
+			defer func() { msg = fmt.Sprint(recover()) }()
+			r := NewRouter()
+			for _, p := range paths {
+				r.Get(p, RouteOptions{Handler: func(c Context) error { return nil }})
+			}
+			return ""
+		}()
+		if !strings.Contains(msg, "no / before catch-all") {
+			t.Errorf("%v: panic %q", paths, msg)
+		}
+	}
+}
+
+// Audit API-10: a trailing-slash redirect is relative, so it keeps the scheme
+// and host the client used, and escapes the path; it is only sent to a route
+// that exists; and requests that match no route have no Pattern.
+func TestAuditTrailingSlashRedirects(t *testing.T) {
+	r := NewRouter()
+	var patterns []string
+	r.Use(func(c Context) error {
+		patterns = append(patterns, c.Pattern())
+		return c.Next()
+	})
+	for _, p := range []string{"/users/", "/e/:id/x", "/p/:id"} {
+		r.Get(p, RouteOptions{Handler: func(c Context) error { return c.SendString(200, "ok") }})
+	}
+	r.Post("/only-post", RouteOptions{Handler: func(c Context) error { return nil }})
+	for path, want := range map[string]string{
+		"/users?page=2":     "301 /users/?page=2",
+		"/e/1/x/":           "301 /e/1/x",
+		"/e/1/":             "404 ", // /e/1 is not a route
+		"/p/a%0D%0Ab/":      "301 /p/a%0D%0Ab",
+		"/p/a%5Cb/":         "400 ", // encoded separators are refused before routing
+		"/p/%2Fevil.com/":   "400 ",
+		"/p/caf%C3%A9/":     "301 /p/caf%C3%A9",
+		"/only-post":        "405 ",
+		"/nowhere":          "404 ",
+		"/users/?a=1&b=%20": "200 ",
+	} {
+		patterns = patterns[:0]
+		p, q, _ := strings.Cut(path, "?")
+		query := map[string]string{}
+		for _, kv := range strings.Split(q, "&") {
+			if k, v, ok := strings.Cut(kv, "="); ok {
+				query[k] = v
+			}
+		}
+		resp, err := r.Test(TestOptions{Method: "GET", Path: p, Query: query})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := fmt.Sprint(resp.StatusCode, " ", resp.HeaderMap.Get("Location")); got != want {
+			t.Errorf("GET %s: %q, want %q", path, got, want)
+		}
+		if resp.StatusCode != 200 && resp.StatusCode != 400 && (len(patterns) != 1 || patterns[0] != "") {
+			t.Errorf("GET %s: middleware saw Pattern %q, want \"\"", path, patterns)
+		}
 	}
 }

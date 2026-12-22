@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"reflect"
 	"strings"
+	"unicode/utf8"
 )
 
 func IsNotEmpty(c ValidatorContext) func(val any) error {
@@ -86,21 +87,29 @@ func ContainsAny(c ValidatorContext) func(val any) error {
 	}, "value must contain any of '%s'")
 }
 
+// runeOption returns the rune a rule's single option names: a rune given in
+// code, or a one-character string from a validate tag.
+func runeOption(opts []any) (rune, bool) {
+	if len(opts) != 1 {
+		return 0, false
+	}
+	switch o := opts[0].(type) {
+	case rune:
+		return o, true
+	case string:
+		r, size := utf8.DecodeRuneInString(o)
+		if size == 0 || size != len(o) || (r == utf8.RuneError && size == 1) {
+			return 0, false
+		}
+		return r, true
+	}
+	return 0, false
+}
+
 func ContainsRune(c ValidatorContext) func(val any) error {
+	r, ok := runeOption(c.Options)
 	return validateString(c, func(v string) bool {
-		if len(c.Options) != 1 {
-			return false
-		}
-		r, ok := c.Options[0].(rune)
-		if !ok {
-			// Try int32 which is alias for rune
-			if i, ok := c.Options[0].(int32); ok {
-				r = rune(i)
-			} else {
-				return false
-			}
-		}
-		return strings.ContainsRune(v, r)
+		return ok && strings.ContainsRune(v, r)
 	}, "value must contain rune '%v'")
 }
 
@@ -131,19 +140,9 @@ func ExcludesAll(c ValidatorContext) func(val any) error {
 }
 
 func ExcludesRune(c ValidatorContext) func(val any) error {
+	r, ok := runeOption(c.Options)
 	return validateString(c, func(v string) bool {
-		if len(c.Options) != 1 {
-			return false
-		}
-		r, ok := c.Options[0].(rune)
-		if !ok {
-			if i, ok := c.Options[0].(int32); ok {
-				r = rune(i)
-			} else {
-				return false
-			}
-		}
-		return !strings.ContainsRune(v, r)
+		return ok && !strings.ContainsRune(v, r)
 	}, "value must not contain rune '%v'")
 }
 

@@ -134,12 +134,29 @@ type RuleDef struct {
 	present              bool
 	jsonBindMaxDepth     uint8
 
+	// needsBody reports that a property of this request body is required or
+	// present. Only JSON fills defaults, so an empty body of any other content
+	// type is rejected even when such a property has one.
+	needsBody bool
+	// needsJSONBody reports that a property of this request body is required
+	// or present and has no default that an empty JSON body fills, so the
+	// empty body is rejected. A by-value struct body is filled as {} would be;
+	// a pointer or spec body isn't, so there any such property counts.
+	needsJSONBody bool
+	// fillsEmptyBody reports that a property of this struct body has a
+	// default, so an empty JSON body is decoded as {} to fill it.
+	fillsEmptyBody bool
+
 	tags         map[string][]string
 	accessor     fieldAccessor
 	jsonKeyBytes []byte
 	omitEmpty    bool // json:",omitempty"
 	omitZero     bool // json:",omitzero"
 	skipJSON     bool // json:"-"
+
+	// ptrMarshaler reports that the field's type declares MarshalJSON on its
+	// pointer only, so the encoder calls it through a pointer to the value.
+	ptrMarshaler bool
 
 	// spec is the custom spec that reads and writes the value, or nil.
 	spec *fieldSpec
@@ -209,6 +226,7 @@ func newRuleDef(sf reflect.StructField, defStr string, defVal any, rules []ruleO
 	return &RuleDef{
 		typ:                  sf.Type,
 		kind:                 sf.Type.Kind(),
+		ptrMarshaler:         sf.Type != nil && hasPointerMarshaler(sf.Type),
 		field:                tagName,
 		fieldName:            fieldName,
 		defStr:               defStr,
@@ -230,6 +248,46 @@ func newRuleDef(sf reflect.StructField, defStr string, defVal any, rules []ruleO
 		},
 		jsonKeyBytes: preComputeJSONKey(tagName),
 	}
+}
+
+// bodyRequired reports whether an empty request body fails r: the body itself,
+// or one of its properties, is required or present. A property with a default
+// is filled, and so passes, only when the parser fills defaults, as JSON does.
+func (r *RuleDef) bodyRequired(fillsDefaults bool) bool {
+	if r.required || r.present {
+		return true
+	}
+	if fillsDefaults {
+		return r.needsJSONBody
+	}
+	return r.needsBody
+}
+
+// propertyNeedsValue reports whether a property of r is required or present,
+// and, when fillsDefaults is set, has no default. A missing property is walked
+// only when it needs a value, so properties deeper down are checked only
+// through such a property.
+func propertyNeedsValue(r *RuleDef, fillsDefaults bool) bool {
+	for _, child := range r.orderedProps {
+		if (child.required || child.present) && (!fillsDefaults || !child.hasDefault()) {
+			return true
+		}
+	}
+	return false
+}
+
+// propertyHasDefault reports whether a property of r has a default.
+func propertyHasDefault(r *RuleDef) bool {
+	for _, child := range r.orderedProps {
+		if child.hasDefault() {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *RuleDef) hasDefault() bool {
+	return r.defVal != nil || (r.spec != nil && r.spec.defVal != nil)
 }
 
 func (r *RuleDef) hasRule(rule string) bool {
@@ -376,28 +434,28 @@ func (s *schemaRules) getReqRules(key schemaField) *RuleDef {
 	return nil
 }
 
-func (s *schemaRules) reqContent() cont.ContentType {
+// reqContent returns the request content type the schema declares in a
+// content-type header's default tag, and whether it declares one. Without one,
+// the body is JSON.
+func (s *schemaRules) reqContent() (cont.ContentType, bool) {
 	hs := s.getReqRules(schemaHeaders)
 	if hs != nil {
+		// Header names are compiled in lower case.
 		if v, ok := hs.properties["content-type"]; ok && len(v.defStr) > 0 {
-			return cont.ContentType(v.defStr)
-
-		} else if v, ok := hs.properties["Content-Type"]; ok && len(v.defStr) > 0 {
-			return cont.ContentType(v.defStr)
+			return cont.ContentType(v.defStr), true
 		}
 	}
 
-	return cont.ApplicationJson
+	return cont.ApplicationJson, false
 }
 
 func (s *schemaRules) respContent(code int) cont.ContentType {
 	_, hsc, _ := s.getRespRulesByCode(code)
 	if hsc != nil {
 		if hs, ok := hsc[string(schemaHeaders)]; ok {
+			// The content-type field is compiled under this name, whatever
+			// its case.
 			if v, ok := hs.properties["content-type"]; ok && len(v.defStr) > 0 {
-				return cont.ContentType(v.defStr)
-
-			} else if v, ok := hs.properties["Content-Type"]; ok && len(v.defStr) > 0 {
 				return cont.ContentType(v.defStr)
 			}
 		}
@@ -422,14 +480,14 @@ func (s *schemaRules) getRespRulesByCode(code int) (string, ruleDefMap, error) {
 				return redirectFieldName, resp, nil
 			}
 		} else if code >= 400 && code <= 499 {
-			if resp, ok := s.responses[redirectFieldName]; ok {
-				return redirectFieldName, resp, nil
+			if resp, ok := s.responses[clientErr]; ok {
+				return clientErr, resp, nil
 			} else if resp, ok := s.responses[errFieldName]; ok {
 				return errFieldName, resp, nil
 			}
-		} else if code >= 500 && code <= 599 { // Should have an error field
-			if resp, ok := s.responses[errFieldName]; ok {
-				return errFieldName, resp, nil
+		} else if code >= 500 && code <= 599 {
+			if resp, ok := s.responses[serverErr]; ok {
+				return serverErr, resp, nil
 			} else if resp, ok := s.responses[errFieldName]; ok {
 				return errFieldName, resp, nil
 			}
@@ -445,6 +503,11 @@ func (s *schemaRules) getRespRulesByCode(code int) (string, ruleDefMap, error) {
 	if info, ok := codeToStatuses[code]; ok {
 		if resp, ok := s.responses[info.Field]; ok {
 			return info.Field, resp, nil
+		}
+		if info.Alias != "" {
+			if resp, ok := s.responses[info.Alias]; ok {
+				return info.Alias, resp, nil
+			}
 		}
 		return handleDefaults()
 	}

@@ -20,6 +20,7 @@ import (
 	fasthttpws "github.com/fasthttp/websocket"
 	"github.com/michaelolof/gofi"
 	gofiws "github.com/michaelolof/gofi/websocket"
+	"github.com/valyala/fasthttp"
 )
 
 func inSubprocess(t *testing.T, child func(t *testing.T)) {
@@ -258,8 +259,11 @@ func TestSecuritySessionDoneOnShutdown(t *testing.T) {
 func TestSecuritySessionLimit(t *testing.T) {
 	registry := gofiws.NewSessionRegistry(gofiws.RegistryOptions{MaxSessions: 1})
 	s := gofi.NewFasthttpServer()
+	var upgradeErrors atomic.Int32
 	s.Router().Get("/ws", gofiws.DefineWebSocket(gofiws.WebSocketOptions{
-		Runtime: gofiws.RuntimeOptions{Registry: registry},
+		Runtime: gofiws.RuntimeOptions{Registry: registry, Hooks: gofiws.Hooks{
+			OnUpgradeError: func(gofi.Context, error) { upgradeErrors.Add(1) },
+		}},
 		Handler: func(ws *gofiws.Session) error {
 			for {
 				if _, _, err := ws.ReadMessage(); err != nil {
@@ -280,6 +284,112 @@ func TestSecuritySessionLimit(t *testing.T) {
 	_, resp, err := fasthttpws.DefaultDialer.Dial("ws://"+addr+"/ws", nil)
 	if err == nil || resp == nil || resp.StatusCode != 503 {
 		t.Fatalf("second session admitted past the limit (err %v)", err)
+	}
+	if n := upgradeErrors.Load(); n != 1 {
+		t.Fatalf("OnUpgradeError called %d times for a refusal at the session limit, want 1", n)
+	}
+}
+
+// API-06: closing or draining a session while its handler writes is free of
+// data races: the registry and the handler share one Session, and Close only
+// touches state that is safe to change concurrently. Run with -race.
+func TestSecuritySessionCloseWhileWriting(t *testing.T) {
+	registry := gofiws.NewSessionRegistry()
+	s := gofi.NewFasthttpServer()
+	ended := make(chan error, 2)
+	writeUntilClosed := func(ws *gofiws.Session) error {
+		for {
+			if err := ws.WriteMessage(gofiws.TextMessage, []byte("tick")); err != nil {
+				return err
+			}
+		}
+	}
+	s.Router().Get("/drain", gofiws.DefineWebSocket(gofiws.WebSocketOptions{
+		Runtime: gofiws.RuntimeOptions{Registry: registry, WriteTimeout: time.Second},
+		Handler: func(ws *gofiws.Session) error {
+			ended <- writeUntilClosed(ws)
+			return nil
+		},
+	}))
+	s.Router().Get("/close", gofiws.DefineWebSocket(gofiws.WebSocketOptions{
+		Runtime: gofiws.RuntimeOptions{WriteTimeout: time.Second},
+		Handler: func(ws *gofiws.Session) error {
+			go func() {
+				time.Sleep(20 * time.Millisecond)
+				_ = ws.CloseWithReason(fasthttpws.CloseNormalClosure, "bye")
+			}()
+			ended <- writeUntilClosed(ws)
+			return nil
+		},
+	}))
+	addr := startWSServer(t, s)
+
+	readAll := func(path string) {
+		conn, _, err := fasthttpws.DefaultDialer.Dial("ws://"+addr+path, nil)
+		if err != nil {
+			t.Fatalf("%s: %v", path, err)
+		}
+		go func() {
+			defer conn.Close()
+			for {
+				if _, _, err := conn.ReadMessage(); err != nil {
+					return
+				}
+			}
+		}()
+	}
+
+	readAll("/drain")
+	for registry.Active() == 0 {
+		time.Sleep(5 * time.Millisecond)
+	}
+	time.Sleep(20 * time.Millisecond)
+	ctx, cancel := stdcontext.WithTimeout(stdcontext.Background(), 2*time.Second)
+	defer cancel()
+	if err := registry.DrainContext(ctx); err != nil {
+		t.Fatalf("drain: %v", err)
+	}
+	readAll("/close")
+	for i := 0; i < 2; i++ {
+		select {
+		case err := <-ended:
+			if err == nil {
+				t.Fatal("writes kept succeeding after the session was closed")
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("writing session did not end after Close")
+		}
+	}
+}
+
+// API-06: the connection is closed even when OnSessionEnd panics. fasthttp
+// closes hijacked connections itself unless KeepHijackedConns is set, so the
+// router runs under a server that keeps them.
+func TestSecuritySessionEndPanicClosesConn(t *testing.T) {
+	r := gofi.NewRouter()
+	r.Get("/ws", gofiws.DefineWebSocket(gofiws.WebSocketOptions{
+		Runtime: gofiws.RuntimeOptions{Hooks: gofiws.Hooks{
+			OnSessionEnd: func(gofi.Context, time.Duration) { panic("hook failed") },
+		}},
+		Handler: func(ws *gofiws.Session) error { return nil },
+	}))
+	srv := &fasthttp.Server{Handler: r.Handler(), KeepHijackedConns: true}
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = srv.Serve(ln) }()
+	defer func() { _ = srv.Shutdown(); _ = ln.Close() }()
+
+	conn, _, err := fasthttpws.DefaultDialer.Dial("ws://"+ln.Addr().String()+"/ws", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_, _, err = conn.ReadMessage()
+	if ne, ok := err.(net.Error); ok && ne.Timeout() {
+		t.Fatal("connection left open after OnSessionEnd panicked")
 	}
 }
 
@@ -382,4 +492,62 @@ func sessionGoroutines() int {
 		}
 	}
 	return n
+}
+
+// A panicking OnSessionStart hook leaves no session in the registry, so
+// draining still completes.
+func TestSecuritySessionStartPanicUntracks(t *testing.T) {
+	registry := gofiws.NewSessionRegistry()
+	s := gofi.NewFasthttpServer()
+	s.Router().Get("/ws", gofiws.DefineWebSocket(gofiws.WebSocketOptions{
+		Runtime: gofiws.RuntimeOptions{Registry: registry, Hooks: gofiws.Hooks{
+			OnSessionStart: func(gofi.Context) { panic("hook failed") },
+		}},
+		Handler: func(ws *gofiws.Session) error { return nil },
+	}))
+	addr := startWSServer(t, s)
+	conn, _, err := fasthttpws.DefaultDialer.Dial("ws://"+addr+"/ws", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	ctx, cancel := stdcontext.WithTimeout(stdcontext.Background(), time.Second)
+	defer cancel()
+	time.Sleep(50 * time.Millisecond)
+	if err := registry.DrainContext(ctx); err != nil {
+		t.Fatalf("drain did not complete, %d sessions still tracked: %v", registry.Active(), err)
+	}
+}
+
+// Draining while sessions end on their own never touches a connection
+// fasthttp has already taken back. Run with -race.
+func TestSecurityDrainWhileSessionsEnd(t *testing.T) {
+	const sessions = 64
+	registry := gofiws.NewSessionRegistry()
+	s := gofi.NewFasthttpServer()
+	release := make(chan struct{})
+	s.Router().Get("/ws", gofiws.DefineWebSocket(gofiws.WebSocketOptions{
+		Runtime: gofiws.RuntimeOptions{Registry: registry},
+		Handler: func(ws *gofiws.Session) error {
+			<-release
+			return nil
+		},
+	}))
+	addr := startWSServer(t, s)
+	for i := 0; i < sessions; i++ {
+		conn, _, err := fasthttpws.DefaultDialer.Dial("ws://"+addr+"/ws", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+	}
+	for registry.Active() < sessions {
+		time.Sleep(5 * time.Millisecond)
+	}
+	close(release)
+	ctx, cancel := stdcontext.WithTimeout(stdcontext.Background(), 2*time.Second)
+	defer cancel()
+	if err := registry.DrainContext(ctx); err != nil {
+		t.Fatalf("drain: %v", err)
+	}
 }

@@ -206,6 +206,87 @@ func TestCompile_InvalidOneOfOptionPanics(t *testing.T) {
 	}
 }
 
+// A rule that takes a number (min, max, len, lt, gt, lte, gte) panics at
+// registration when its argument is not one number, instead of failing every
+// request (it used to act as 0).
+func TestCompile_RejectsNonNumericLimit(t *testing.T) {
+	type bad struct {
+		Request struct {
+			Body struct {
+				V string `json:"v" validate:"min=abc"`
+			}
+		}
+	}
+	type missing struct {
+		Request struct {
+			Query struct {
+				V int `json:"v" validate:"lte"`
+			}
+		}
+	}
+	type two struct {
+		Request struct {
+			Body struct {
+				V []int `json:"v" validate:"len=1 2"`
+			}
+		}
+	}
+	type ok struct {
+		Request struct {
+			Body struct {
+				V string `json:"v" validate:"min=1,max=2.5,eq=admin"`
+			}
+		}
+	}
+	assert.Equal(t, `gofi: rule "min" in validate tag "min=abc" on field V needs one number, got "abc"`, registrationPanic(nil, &bad{}))
+	assert.Equal(t, `gofi: rule "lte" in validate tag "lte" on field V needs one number, got ""`, registrationPanic(nil, &missing{}))
+	assert.Equal(t, `gofi: rule "len" in validate tag "len=1 2" on field V needs one number, got "1 2"`, registrationPanic(nil, &two{}))
+	assert.Equal(t, "", registrationPanic(nil, &ok{}))
+
+	// NaN and ±Inf parse as floats, but no value compares with NaN and the
+	// OpenAPI document can't carry either (council CR-03).
+	type nan struct {
+		Request struct {
+			Body struct {
+				V float64 `json:"v" validate:"min=NaN"`
+			}
+		}
+	}
+	type inf struct {
+		Request struct {
+			Query struct {
+				V float64 `json:"v" validate:"max=+Inf"`
+			}
+		}
+	}
+	type negInf struct {
+		Request struct {
+			Body struct {
+				V int `json:"v" validate:"gte=-Infinity"`
+			}
+		}
+	}
+	type nanOption struct {
+		Request struct {
+			Body struct {
+				V float64 `json:"v" validate:"oneof=1 NaN"`
+			}
+		}
+	}
+	type infOption struct {
+		Request struct {
+			Body struct {
+				V float32 `json:"v" validate:"oneof=Inf"`
+			}
+		}
+	}
+	assert.Equal(t, `gofi: rule "min" in validate tag "min=NaN" on field V needs one number, got "NaN"`, registrationPanic(nil, &nan{}))
+	assert.Equal(t, `gofi: rule "max" in validate tag "max=+Inf" on field V needs one number, got "+Inf"`, registrationPanic(nil, &inf{}))
+	assert.Equal(t, `gofi: rule "gte" in validate tag "gte=-Infinity" on field V needs one number, got "-Infinity"`, registrationPanic(nil, &negInf{}))
+	assert.Equal(t, `gofi: invalid oneof option "NaN" on field v; it must be a number`, registrationPanic(nil, &nanOption{}))
+	assert.Equal(t, `gofi: invalid oneof option "Inf" on field v; it must be a number`, registrationPanic(nil, &infOption{}))
+}
+
 func TestCompile_RejectsUnreadableParam(t *testing.T) {
 	type bytes4 [4]byte
 	type path struct {
@@ -583,4 +664,51 @@ func TestCompile_RejectsUnsupportedCookie(t *testing.T) {
 		assert.Equal(t, "d", q.C.Value)
 		assert.Equal(t, "e", q.PC.Value)
 	})
+}
+
+// Audit API-11: oneof options are read in the field's own type, so a uint64
+// option above the int64 range is accepted, a float64 option is documented as
+// written, and an option the field can't hold panics at registration.
+func TestAuditOneOfOptionsMatchFieldType(t *testing.T) {
+	type S struct {
+		Ok struct {
+			Body struct {
+				U64 uint64  `json:"u64" validate:"oneof=18446744073709551615 1"`
+				U32 uint32  `json:"u32" validate:"oneof=4294967295"`
+				I64 int64   `json:"i64" validate:"oneof=-9223372036854775808"`
+				F64 float64 `json:"f64" validate:"oneof=0.1 0.2"`
+				F32 float32 `json:"f32" validate:"oneof=0.1"`
+			}
+		}
+	}
+	compiled := NewRouter().(*serveMux).compileSchema(&S{}, Info{})
+	props := compiled.specs.responsesSchema["Ok"].Properties
+	for field, want := range map[string]string{
+		"u64": `[18446744073709551615,1]`,
+		"u32": `[4294967295]`,
+		"i64": `[-9223372036854775808]`,
+		"f64": `[0.1,0.2]`,
+		"f32": `[0.1]`,
+	} {
+		got, err := json.Marshal(props[field].Enum)
+		require.NoError(t, err)
+		assert.Equal(t, want, string(got), field)
+	}
+
+	type Int8 struct {
+		Request struct {
+			Body struct {
+				V int8 `json:"v" validate:"oneof=1 300"`
+			}
+		}
+	}
+	type Uint8 struct {
+		Request struct {
+			Body struct {
+				V uint8 `json:"v" validate:"oneof=-1"`
+			}
+		}
+	}
+	assert.Equal(t, `gofi: invalid oneof option "300" on field v; it must be a number of type int8`, registrationPanic(nil, &Int8{}))
+	assert.Equal(t, `gofi: invalid oneof option "-1" on field v; it must be a number of type uint8`, registrationPanic(nil, &Uint8{}))
 }

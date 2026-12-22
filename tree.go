@@ -241,10 +241,10 @@ func (n *node) insertChild(path, fullPath string, data *routeData) {
 				panic("catch-all conflicts with existing handle for the path segment root in path '" + fullPath + "'")
 			}
 
-			i--
-			if path[i] != '/' {
+			if i == 0 || path[i-1] != '/' {
 				panic("no / before catch-all in path '" + fullPath + "'")
 			}
+			i--
 
 			n.path = path[:i]
 

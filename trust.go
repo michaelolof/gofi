@@ -130,22 +130,7 @@ func (p *trustPolicy) hops(c *context) []forwardedHop {
 	var hops []forwardedHop
 	if p.useForwarded {
 		for _, value := range c.fctx.Request.Header.PeekAll("Forwarded") {
-			for _, element := range strings.Split(string(value), ",") {
-				var hop forwardedHop
-				for _, pair := range strings.Split(element, ";") {
-					k, v, _ := strings.Cut(strings.TrimSpace(pair), "=")
-					v = strings.Trim(v, `"`)
-					switch strings.ToLower(k) {
-					case "for":
-						hop.addr = v
-					case "proto":
-						hop.proto = v
-					case "host":
-						hop.host = v
-					}
-				}
-				hops = append(hops, hop)
-			}
+			hops = appendForwardedHops(hops, string(value))
 		}
 		return hops
 	}
@@ -176,6 +161,70 @@ func (p *trustPolicy) hops(c *context) []forwardedHop {
 		}
 	}
 	return hops
+}
+
+// appendForwardedHops appends one hop for each element of an RFC 7239
+// Forwarded value. Elements are separated by commas and parameters by
+// semicolons, except inside quoted strings, whose escapes are undone.
+func appendForwardedHops(hops []forwardedHop, v string) []forwardedHop {
+	var hop forwardedHop
+	start, quoted, escaped := 0, false, false
+	for i := 0; i <= len(v); i++ {
+		if i < len(v) {
+			switch ch := v[i]; {
+			case escaped:
+				escaped = false
+				continue
+			case quoted && ch == '\\':
+				escaped = true
+				continue
+			case ch == '"':
+				quoted = !quoted
+				continue
+			case quoted || (ch != ';' && ch != ','):
+				continue
+			}
+		}
+		setForwardedParam(&hop, v[start:i])
+		start = i + 1
+		if i == len(v) || v[i] == ',' {
+			hops = append(hops, hop)
+			hop = forwardedHop{}
+		}
+	}
+	return hops
+}
+
+// setForwardedParam records one name=value parameter of a Forwarded element.
+func setForwardedParam(hop *forwardedHop, param string) {
+	k, v, _ := strings.Cut(strings.TrimSpace(param), "=")
+	if len(v) >= 2 && v[0] == '"' && v[len(v)-1] == '"' {
+		v = unescapeQuoted(v[1 : len(v)-1])
+	}
+	switch strings.ToLower(k) {
+	case "for":
+		hop.addr = v
+	case "proto":
+		hop.proto = v
+	case "host":
+		hop.host = v
+	}
+}
+
+// unescapeQuoted undoes the quoted-pairs (a backslash and the character it
+// escapes) of a quoted string's content.
+func unescapeQuoted(s string) string {
+	if strings.IndexByte(s, '\\') < 0 {
+		return s
+	}
+	b := make([]byte, 0, len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\\' && i+1 < len(s) {
+			i++
+		}
+		b = append(b, s[i])
+	}
+	return string(b)
 }
 
 func lastListValue(v string) string {
@@ -219,26 +268,21 @@ func (p *trustPolicy) resolve(c *context) (string, string, string) {
 		return peer.String(), scheme, host
 	}
 
-	// The connection comes from a trusted proxy: the nearest hop's scheme and
-	// host describe the original request. Walk the client chain from the
-	// right and stop at the first address not trusted.
+	// The connection comes from a trusted proxy. Walk the chain from the
+	// right: each hop was written by a trusted proxy until an address that is
+	// not trusted is reached. The client is the last address reached; the
+	// scheme and host come from the nearest of those hops that supplies them,
+	// which is the edge proxy's when the proxies inside it supply neither.
 	hops := p.hops(c)
-	if len(hops) > 0 {
-		nearest := hops[len(hops)-1]
-		if !c.fctx.IsTLS() {
-			switch strings.ToLower(nearest.proto) {
-			case "https":
-				scheme = "https"
-			case "http":
-				scheme = "http"
-			}
-		}
-		if nearest.host != "" {
-			host = nearest.host
-		}
-	}
 	client := peer
+	var proto, forwardedHost string
 	for i, examined := len(hops)-1, 0; i >= 0 && examined < p.maxEntries; i, examined = i-1, examined+1 {
+		if proto == "" {
+			proto = hops[i].proto
+		}
+		if forwardedHost == "" {
+			forwardedHost = hops[i].host
+		}
 		if hops[i].addr == "" {
 			break
 		}
@@ -251,14 +295,31 @@ func (p *trustPolicy) resolve(c *context) (string, string, string) {
 			break
 		}
 	}
+	if !c.fctx.IsTLS() {
+		switch strings.ToLower(proto) {
+		case "https":
+			scheme = "https"
+		case "http":
+			scheme = "http"
+		}
+	}
+	if forwardedHost != "" {
+		host = forwardedHost
+	}
 	return client.String(), scheme, host
 }
 
 // normalizeHost validates a host[:port] value and returns its lower-case
 // name without port or trailing dot. Only ASCII names and IP literals are
 // accepted; internationalized names must arrive in their A-label form.
+// Surrounding spaces are ignored; control characters, tabs included, are not.
 func normalizeHost(h string) (string, bool) {
-	h = strings.TrimSpace(h)
+	for i := 0; i < len(h); i++ {
+		if h[i] < 0x20 || h[i] == 0x7f {
+			return "", false
+		}
+	}
+	h = strings.Trim(h, " ")
 	if h == "" || len(h) > 255 {
 		return "", false
 	}
@@ -274,7 +335,7 @@ func normalizeHost(h string) (string, bool) {
 		if err != nil || !addr.Is6() || addr.Zone() != "" {
 			return "", false
 		}
-		if rest := h[end+1:]; rest != "" && !validPort(strings.TrimPrefix(rest, ":")) {
+		if rest := h[end+1:]; rest != "" && (rest[0] != ':' || !validPort(rest[1:])) {
 			return "", false
 		}
 		return "[" + addr.String() + "]", true
@@ -299,16 +360,20 @@ func normalizeHost(h string) (string, bool) {
 	return name, true
 }
 
+// validPort reports whether p is a port from 1 to 65535 written without
+// leading zeros.
 func validPort(p string) bool {
-	if p == "" || len(p) > 5 {
+	if p == "" || len(p) > 5 || p[0] == '0' {
 		return false
 	}
+	n := 0
 	for i := 0; i < len(p); i++ {
 		if p[i] < '0' || p[i] > '9' {
 			return false
 		}
+		n = n*10 + int(p[i]-'0')
 	}
-	return true
+	return n <= 65535
 }
 
 func (p *trustPolicy) middleware(c Context) error {
@@ -319,7 +384,7 @@ func (p *trustPolicy) middleware(c Context) error {
 		if !valid || (p.allowedHosts != nil && !p.allowedHosts[name]) {
 			return NewHTTPError(http.StatusMisdirectedRequest, http.StatusText(http.StatusMisdirectedRequest))
 		}
-		cc.host = host
+		cc.host = strings.Trim(host, " ")
 	}
 	return c.Next()
 }

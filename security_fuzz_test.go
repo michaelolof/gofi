@@ -43,9 +43,19 @@ func FuzzErrorEnvelope(f *testing.F) {
 func FuzzValidHeaderField(f *testing.F) {
 	f.Add("value")
 	f.Add("a\r\nSet-Cookie: x=1")
+	f.Add("X-Foo: bar")
+	f.Add("a\tb")
 	f.Fuzz(func(t *testing.T, s string) {
-		if validHeaderField(s) == strings.ContainsAny(s, "\r\n\x00") {
-			t.Fatalf("validHeaderField(%q) = %v", s, validHeaderField(s))
+		// A value never carries a byte that splits or ends a header line.
+		if validHeaderValue(s) && strings.ContainsAny(s, "\r\n\x00") {
+			t.Fatalf("validHeaderValue(%q) accepted a line break or NUL", s)
+		}
+		// A name is a token: no separator a client would read as the end of it.
+		if validHeaderName(s) && (s == "" || strings.ContainsAny(s, ":;, \t\r\n\x00\"()/<=>?@[\\]{}\x7f")) {
+			t.Fatalf("validHeaderName(%q) accepted a separator", s)
+		}
+		if validHeaderName(s) && !validHeaderValue(s) {
+			t.Fatalf("validHeaderName(%q) accepted a control byte", s)
 		}
 	})
 }

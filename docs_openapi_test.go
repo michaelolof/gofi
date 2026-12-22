@@ -147,6 +147,26 @@ func TestOpenAPISpec_BoundsUseTypeKeywords(t *testing.T) {
 	assert.NotContains(t, age, "minLength")
 }
 
+// A number example of NaN or ±Inf is dropped, as one that doesn't parse is,
+// since JSON can't write it; the document still marshals (council CR-03).
+func TestOpenAPISpec_NonFiniteExampleIsDropped(t *testing.T) {
+	type schema struct {
+		Request struct {
+			Body struct {
+				Rate  float64 `json:"rate" example:"NaN"`
+				Ratio float32 `json:"ratio" example:"-Inf"`
+				Spec  float64 `json:"spec" example:"1.5"`
+			}
+		}
+	}
+	r := NewRouter()
+	r.Post("/p", RouteOptions{Schema: &schema{}, Handler: func(c Context) error { return nil }})
+	props := dig(t, specJSON(t, r, DocsOptions{}), "paths", "/p", "post", "requestBody", "content", "application/json", "schema", "properties").(map[string]any)
+	assert.NotContains(t, props["rate"], "example")
+	assert.NotContains(t, props["ratio"], "example")
+	assert.Equal(t, 1.5, props["spec"].(map[string]any)["example"])
+}
+
 type timeLayoutSchema struct {
 	Request struct {
 		Body struct {

@@ -44,3 +44,14 @@ func TestPaymentRules(t *testing.T) {
 		})
 	}
 }
+
+// An empty value has no digits, so it has no valid Luhn checksum.
+func TestLuhnChecksumEmpty(t *testing.T) {
+	validator := HasLuhnChecksum(ValidatorContext{Kind: reflect.String})
+	if err := validator(""); err == nil {
+		t.Error(`luhn_checksum("") passed`)
+	}
+	if err := validator("79927398713"); err != nil {
+		t.Errorf("luhn_checksum: %v", err)
+	}
+}

@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"math"
 	"reflect"
-	"strconv"
 
 	"github.com/michaelolof/gofi/utils"
 
@@ -29,6 +28,19 @@ const (
 type eof struct{}
 
 var EOF eof
+
+// finiteFloat reads node as a float64. fastjson also reads NaN and Inf, and
+// 1e400 as an infinity; JSON has no form for them, so they are refused.
+func finiteFloat(node *fastjson.Value) (any, error) {
+	v, err := node.Float64()
+	if err != nil {
+		return nil, err
+	}
+	if math.IsInf(v, 0) || math.IsNaN(v) {
+		return nil, rangeError(string(node.MarshalTo(nil)), reflect.Float64)
+	}
+	return v, nil
+}
 
 // rangeError reports a JSON number that does not fit the target kind.
 func rangeError(v any, kind reflect.Kind) error {
@@ -133,14 +145,19 @@ func (p *ParsedJson) GetByKind(kind reflect.Kind, format utils.ObjectFormats, ke
 		if err != nil {
 			return nil, err
 		}
-		if math.Abs(v) > math.MaxFloat32 && !math.IsInf(v, 0) {
-			return nil, rangeError(v, kind)
+		if math.Abs(v) > math.MaxFloat32 || math.IsNaN(v) {
+			// The number as sent: 1e400 reads as an infinity.
+			return nil, rangeError(string(obj.MarshalTo(nil)), kind)
 		}
 		return float32(v), nil
 	case reflect.Float64:
 		v, err := obj.Float64()
 		if err != nil {
 			return nil, err
+		}
+		if math.IsInf(v, 0) || math.IsNaN(v) {
+			// The number as sent: 1e400 reads as an infinity.
+			return nil, rangeError(string(obj.MarshalTo(nil)), kind)
 		}
 		return v, nil
 	case reflect.Bool:
@@ -272,14 +289,19 @@ func GetNodeByKind(node *fastjson.Value, kind reflect.Kind, format utils.ObjectF
 		if err != nil {
 			return nil, err
 		}
-		if math.Abs(v) > math.MaxFloat32 && !math.IsInf(v, 0) {
-			return nil, rangeError(v, kind)
+		if math.Abs(v) > math.MaxFloat32 || math.IsNaN(v) {
+			// The number as sent: 1e400 reads as an infinity.
+			return nil, rangeError(string(node.MarshalTo(nil)), kind)
 		}
 		return float32(v), nil
 	case reflect.Float64:
 		v, err := node.Float64()
 		if err != nil {
 			return nil, err
+		}
+		if math.IsInf(v, 0) || math.IsNaN(v) {
+			// The number as sent: 1e400 reads as an infinity.
+			return nil, rangeError(string(node.MarshalTo(nil)), kind)
 		}
 		return v, nil
 	case reflect.Bool:
@@ -402,11 +424,11 @@ func (p *ParsedJson) GetAnyValue(keys []string) (any, error) {
 
 	switch v.Type() {
 	case fastjson.TypeString:
-		s := v.String()
-		if len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' {
-			return strconv.Unquote(s)
+		b, err := v.StringBytes()
+		if err != nil {
+			return nil, err
 		}
-		return s, nil
+		return string(b), nil
 	case fastjson.TypeTrue:
 		return true, nil
 	case fastjson.TypeFalse:
@@ -415,7 +437,7 @@ func (p *ParsedJson) GetAnyValue(keys []string) (any, error) {
 		return nil, nil
 	case fastjson.TypeArray, fastjson.TypeObject:
 		var vany any
-		if err := json.Unmarshal(v.GetStringBytes(), &vany); err != nil {
+		if err := json.Unmarshal(v.MarshalTo(nil), &vany); err != nil {
 			return nil, err
 		}
 		return vany, nil
@@ -425,12 +447,7 @@ func (p *ParsedJson) GetAnyValue(keys []string) (any, error) {
 			return iv, nil
 		}
 
-		fv, err := v.Float64()
-		if err != nil {
-			return nil, err
-		}
-
-		return fv, nil
+		return finiteFloat(v)
 	}
 
 	return nil, errors.New("unknown value passed")
@@ -444,11 +461,11 @@ func GetAnyValueFromNode(node *fastjson.Value) (any, error) {
 
 	switch node.Type() {
 	case fastjson.TypeString:
-		s := node.String()
-		if len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' {
-			return strconv.Unquote(s)
+		b, err := node.StringBytes()
+		if err != nil {
+			return nil, err
 		}
-		return s, nil
+		return string(b), nil
 	case fastjson.TypeTrue:
 		return true, nil
 	case fastjson.TypeFalse:
@@ -467,12 +484,7 @@ func GetAnyValueFromNode(node *fastjson.Value) (any, error) {
 			return iv, nil
 		}
 
-		fv, err := node.Float64()
-		if err != nil {
-			return nil, err
-		}
-
-		return fv, nil
+		return finiteFloat(node)
 	}
 
 	return nil, errors.New("unknown value passed to GetAnyValueFromNode")
@@ -489,11 +501,7 @@ func extractRawValue(node *fastjson.Value) (any, error) {
 		}
 		return string(v), nil
 	case fastjson.TypeNumber:
-		v, err := node.Float64()
-		if err != nil {
-			return nil, err
-		}
-		return v, nil
+		return finiteFloat(node)
 	case fastjson.TypeTrue:
 		return true, nil
 	case fastjson.TypeFalse:

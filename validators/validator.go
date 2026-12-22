@@ -19,29 +19,55 @@ func Validate(val any, rulesStr string) error {
 // CheckRules reports an error if rulesStr names a rule that is neither
 // built in nor in custom, or combines omitempty with required or present.
 func CheckRules(rulesStr string, custom rules.ContextValidators) error {
-	var omitEmpty, required bool
-	for _, def := range parseRules(rulesStr) {
+	_, err := checkRuleDefs(parseRules(rulesStr), custom)
+	return err
+}
+
+// ruleFlags records the modifiers a rule string uses.
+type ruleFlags struct {
+	omitEmpty, required, allowZero bool
+}
+
+// checkRuleDefs checks every rule in defs, as CheckRules does, and reports
+// which modifiers they use.
+func checkRuleDefs(defs []ruleDefinition, custom rules.ContextValidators) (ruleFlags, error) {
+	var f ruleFlags
+	var present bool
+	for _, def := range defs {
 		if !IsKnownRule(def.Name, custom) {
-			return fmt.Errorf("unknown validation rule %q", def.Name)
+			return f, fmt.Errorf("unknown validation rule %q", def.Name)
 		}
 		switch def.Name {
 		case OmitEmpty:
-			omitEmpty = true
-		case "required", "present":
-			required = true
+			f.omitEmpty = true
+		case "required":
+			f.required = true
+		case "present":
+			present = true
+		case "allow_zero":
+			f.allowZero = true
 		}
 	}
-	if omitEmpty && required {
-		return errors.New("omitempty cannot be combined with required or present")
+	if f.omitEmpty && (f.required || present) {
+		return f, errors.New("omitempty cannot be combined with required or present")
 	}
-	return nil
+	return f, nil
 }
 
 // ValidateWith validates a single value against a rule string using the
-// built-in rules and the rules in custom.
+// built-in rules and the rules in custom. Every rule is checked before any
+// runs, as when a route is registered: an unknown rule, or omitempty combined
+// with required or present, is an error whatever the value. As on request
+// fields, required with allow_zero accepts a zero value but not a missing one.
 func ValidateWith(val any, rulesStr string, custom rules.ContextValidators) error {
 	if rulesStr == "" {
 		return nil
+	}
+
+	ruleDefs := parseRules(rulesStr)
+	flags, err := checkRuleDefs(ruleDefs, custom)
+	if err != nil {
+		return err
 	}
 
 	// Rules check the value a pointer points to; a nil pointer is no value.
@@ -57,33 +83,31 @@ func ValidateWith(val any, rulesStr string, custom rules.ContextValidators) erro
 		}
 	}
 
+	if flags.omitEmpty && IsEmpty(val) {
+		return nil
+	}
+
 	valType := reflect.TypeOf(val)
 	valKind := reflect.Invalid
 	if valType != nil {
 		valKind = valType.Kind()
 	}
 
-	ruleDefs := parseRules(rulesStr)
-
 	for _, def := range ruleDefs {
-		if !IsKnownRule(def.Name, custom) {
-			return fmt.Errorf("unknown validation rule %q", def.Name)
-		}
-		if def.Name == OmitEmpty && IsEmpty(val) {
-			return nil
-		}
-	}
-
-	for _, def := range ruleDefs {
-		if def.Name == OmitEmpty {
+		name := def.Name
+		if name == OmitEmpty {
 			continue
+		}
+		// required with allow_zero only demands a value, as present does.
+		if name == "required" && flags.allowZero {
+			name = "present"
 		}
 		// A missing value (nil, or a nil pointer) is checked only by the
 		// presence rules.
-		if val == nil && def.Name != "required" && def.Name != "present" {
+		if val == nil && name != "required" && name != "present" {
 			continue
 		}
-		validatorFn := NewContextValidatorFn(valType, valKind, def.Name, def.Args, custom)
+		validatorFn := NewContextValidatorFn(valType, valKind, name, def.Args, custom)
 		if err := validatorFn(val); err != nil {
 			return err
 		}
@@ -93,6 +117,9 @@ func ValidateWith(val any, rulesStr string, custom rules.ContextValidators) erro
 }
 
 // ValidateStruct validates a struct's fields based on 'validate' tags.
+// Unexported fields are skipped. Fields promoted from embedded structs are
+// checked like the struct's own; when an embedded pointer is nil, its fields
+// have no value, so only their required and present rules can fail.
 func ValidateStruct(s any) error {
 	v := reflect.ValueOf(s)
 	if v.Kind() == reflect.Ptr {
@@ -103,17 +130,21 @@ func ValidateStruct(s any) error {
 		return errors.New("ValidateStruct: value must be a struct or pointer to struct")
 	}
 
-	t := v.Type()
 	var errs []string
 
-	for i := 0; i < v.NumField(); i++ {
-		field := t.Field(i)
+	for _, field := range reflect.VisibleFields(v.Type()) {
+		if !field.IsExported() {
+			continue
+		}
 		tag := field.Tag.Get("validate")
 		if tag == "" {
 			continue
 		}
 
-		fieldVal := v.Field(i).Interface()
+		var fieldVal any
+		if fv, err := v.FieldByIndexErr(field.Index); err == nil {
+			fieldVal = fv.Interface()
+		}
 		if err := Validate(fieldVal, tag); err != nil {
 			errs = append(errs, fmt.Sprintf("field '%s': %v", field.Name, err))
 		}

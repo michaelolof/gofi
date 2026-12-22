@@ -300,27 +300,17 @@ func validateAndOrBindRequest[T any](c *context, shouldBind bool, mask requestPa
 	}
 
 	bodyBytes := c.Body()
-	if len(bodyBytes) == 0 && pdef.required {
-		return schemaPtr, newErrReport(RequestErr, schemaBody, "", "required", errors.New("request body is required"))
-	} else if len(bodyBytes) == 0 {
-		return schemaPtr, nil
+	if len(bodyBytes) == 0 {
+		return schemaPtr, decodeEmptyBody(c, pdef, shouldBind, schemaPtr, &reqStruct)
 	}
 
 	// Create an io.ReadCloser from the body bytes
 	body := io.NopCloser(bytes.NewReader(bodyBytes))
 
-	contentType := c.rules().reqContent()
-	// Fall back to the actual request Content-Type header if the schema
-	// didn't specify one explicitly (allows form/multipart parsing to work
-	// without requiring a schema-defined content-type header).
-	if contentType == cont.ApplicationJson {
-		if actualCT := c.Request().Header.Get("Content-Type"); actualCT != "" {
-			contentType = cont.ContentType(actualCT)
-		}
-	}
+	contentType := requestContentType(c)
 	// Request bodies are never decompressed, so an encoded body cannot be
 	// validated; refuse it rather than parse compressed bytes.
-	if enc := c.headerGet("Content-Encoding"); enc != "" && !strings.EqualFold(enc, "identity") {
+	if encodedBody(c) {
 		return schemaPtr, NewHTTPError(http.StatusUnsupportedMediaType, "request body content encoding is not supported")
 	}
 	sz, err := c.serverOpts.getSerializer(contentType)
@@ -351,19 +341,20 @@ func bindRequestBodyWithoutValidation[T any](c *context, schemaPtr *T, reqStruct
 
 	bodyBytes := c.Body()
 	if len(bodyBytes) == 0 {
+		// Only defaults are bound from an empty body.
+		if pdef.fillsEmptyBody {
+			_ = decodeEmptyBody(c, stripValidationRules(pdef), true, schemaPtr, &reqStruct)
+		}
 		return
 	}
 
-	body := io.NopCloser(bytes.NewReader(bodyBytes))
-	contentType := c.rules().reqContent()
-	// Fall back to the actual request Content-Type header if the schema
-	// didn't specify one explicitly.
-	if contentType == cont.ApplicationJson {
-		if actualCT := c.Request().Header.Get("Content-Type"); actualCT != "" {
-			contentType = cont.ContentType(actualCT)
-		}
+	// An encoded body is refused when it is validated, so it is not bound
+	// here either.
+	if encodedBody(c) {
+		return
 	}
-	sz, err := c.serverOpts.getSerializer(contentType)
+	body := io.NopCloser(bytes.NewReader(bodyBytes))
+	sz, err := c.serverOpts.getSerializer(requestContentType(c))
 	if err != nil {
 		return
 	}
@@ -377,13 +368,75 @@ func bindRequestBodyWithoutValidation[T any](c *context, schemaPtr *T, reqStruct
 	})
 }
 
+// decodeEmptyBody checks a request with no body as a body with no fields. In
+// JSON that is {}, which fills defaults, so a struct body with a default is
+// decoded from {}. Other content types fill no defaults, so a required or
+// present property is missing even when it has one. A content type no parser
+// handles is not refused, since there is no body to parse.
+func decodeEmptyBody(c *context, rules *RuleDef, shouldBind bool, schemaPtr any, body *reflect.Value) error {
+	// A body that is required, or a required or present property without a
+	// default, fails whatever the content type. Without a required, present
+	// or defaulted property it passes whatever the content type. Only between
+	// the two is the content type read.
+	if rules.required || rules.present || rules.needsJSONBody {
+		return errBodyRequired()
+	}
+	if !rules.needsBody && !rules.fillsEmptyBody {
+		return nil
+	}
+	contentType := requestContentType(c)
+	isJSON := jsonMediaType(string(contentType))
+	if rules.bodyRequired(isJSON) {
+		return errBodyRequired()
+	}
+	if !isJSON || !rules.fillsEmptyBody {
+		return nil
+	}
+	sz, err := c.serverOpts.getSerializer(contentType)
+	if err != nil {
+		return nil
+	}
+	return sz.ValidateAndDecodeRequest(io.NopCloser(strings.NewReader("{}")), RequestOptions{
+		ShouldBind:  shouldBind,
+		Context:     &parserContext{c: c},
+		SchemaPtr:   schemaPtr,
+		Body:        body,
+		SchemaRules: rules,
+	})
+}
+
+// requestContentType returns the content type that picks the body parser: the
+// one the schema declares, or else the request's own Content-Type header, or
+// else JSON.
+func requestContentType(c *context) cont.ContentType {
+	contentType, declared := c.rules().reqContent()
+	if !declared {
+		if actual := c.Request().Header.Get("Content-Type"); actual != "" {
+			contentType = cont.ContentType(actual)
+		}
+	}
+	return contentType
+}
+
+// encodedBody reports whether the request body has a content encoding other
+// than identity. Request bodies are never decompressed.
+func encodedBody(c *context) bool {
+	enc := c.headerGet("Content-Encoding")
+	return enc != "" && !strings.EqualFold(enc, "identity")
+}
+
 func stripValidationRules(rule *RuleDef) *RuleDef {
 	if rule == nil {
 		return nil
 	}
 
+	// Every check comes off, so a field that is missing or fails a rule
+	// never stops the rest of the body from binding.
 	clone := *rule
 	clone.required = false
+	clone.present = false
+	clone.needsBody = false
+	clone.needsJSONBody = false
 	clone.max = nil
 	clone.rules = nil
 
@@ -425,18 +478,21 @@ func doValidateStrAndBind(c *context, field schemaField, qv string, def *RuleDef
 		qv = def.defStr
 	}
 
-	if !def.required && qv == "" {
+	// An empty value is a left-out one: there is nothing to parse, and only
+	// required and present apply.
+	if qv == "" {
+		if !def.required && !def.present {
+			return nil
+		}
+		if rule, err := checkPresence(def.rules); err != nil {
+			return newErrReport(RequestErr, field, def.field, rule, err)
+		}
 		return nil
 	}
 
 	var val any
 	var err error
 	if def.spec != nil {
-		if qv == "" {
-			if rule, err := checkPresence(def.rules); err != nil {
-				return newErrReport(RequestErr, field, def.field, rule, err)
-			}
-		}
 		val, err = def.decodeSpecText(qv)
 		if err != nil {
 			return newErrReport(RequestErr, field, def.field, "typeCast", err)

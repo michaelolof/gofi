@@ -2,11 +2,17 @@ package gofi
 
 import (
 	"bufio"
+	stdcontext "context"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"testing"
 	"time"
+
+	"github.com/valyala/fasthttp"
+	"github.com/valyala/fasthttp/fasthttputil"
 )
 
 func TestStream(t *testing.T) {
@@ -75,4 +81,52 @@ func TestStream(t *testing.T) {
 	}
 
 	_ = mux.Shutdown()
+}
+
+// Audit API-04: a Stream producer whose stream is replaced, here by the
+// handler's own response, has its context cancelled, so a producer waiting on
+// it returns and the request context goes back to the pool.
+func TestAuditReplacedStreamIsCancelled(t *testing.T) {
+	r := NewRouter()
+	var captured *context
+	returned := make(chan error, 1)
+	r.Get("/s", RouteOptions{Handler: func(c Context) error {
+		captured = c.(*context)
+		if err := Stream(c, StreamOptions{}, func(ctx stdcontext.Context, w *bufio.Writer) error {
+			select {
+			case <-ctx.Done():
+				returned <- ctx.Err()
+			case <-time.After(5 * time.Second):
+				returned <- errors.New("still waiting")
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+		return c.SendString(200, "replaced")
+	}})
+	ln := fasthttputil.NewInmemoryListener()
+	srv := &fasthttp.Server{Handler: r.Handler()}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Shutdown() })
+	client := &http.Client{Transport: &http.Transport{Dial: func(string, string) (net.Conn, error) { return ln.Dial() }}}
+	resp, err := client.Get("http://x/s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if string(body) != "replaced" {
+		t.Fatalf("body %q", body)
+	}
+	if err := <-returned; !errors.Is(err, stdcontext.Canceled) {
+		t.Fatalf("producer: %v", err)
+	}
+	deadline := time.Now().Add(time.Second)
+	for captured.refs.Load() != 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if n := captured.refs.Load(); n != 0 {
+		t.Fatalf("context still held by %d", n)
+	}
 }

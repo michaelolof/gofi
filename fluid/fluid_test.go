@@ -2,6 +2,7 @@ package fluid
 
 import (
 	"encoding/json"
+	"fmt"
 	"testing"
 )
 
@@ -146,14 +147,83 @@ func TestNumberConstraints(t *testing.T) {
 		WithExclusiveMaximum(ptr(100.0)).
 		WithMultipleOf(ptr(5.0))
 
+	// OpenAPI 3.0.3 writes an exclusive bound as a boolean beside minimum or
+	// maximum (council CR-08).
 	assertJSONContains(t, s, []string{
 		`"type":"number"`,
 		`"minimum":0`,
 		`"maximum":100`,
-		`"exclusiveMinimum":0`,
-		`"exclusiveMaximum":100`,
+		`"exclusiveMinimum":true`,
+		`"exclusiveMaximum":true`,
 		`"multipleOf":5`,
 	})
+}
+
+// An exclusive bound is written in the OpenAPI 3.0.3 form, and with both bounds
+// set the stricter one is written (council CR-08).
+func TestExclusiveBoundsUseOpenAPI303Form(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		schema SchemaObject
+		want   string
+	}{
+		{"exclusive only", NumberSchema().WithExclusiveMinimum(ptr(1.5)).WithExclusiveMaximum(ptr(9.0)),
+			`{"type":"number","minimum":1.5,"maximum":9,"exclusiveMinimum":true,"exclusiveMaximum":true}`},
+		{"exclusive is stricter", NumberSchema().WithMinimum(ptr(0.0)).WithExclusiveMinimum(ptr(2.0)).WithMaximum(ptr(10.0)).WithExclusiveMaximum(ptr(8.0)),
+			`{"type":"number","minimum":2,"maximum":8,"exclusiveMinimum":true,"exclusiveMaximum":true}`},
+		{"inclusive is stricter", NumberSchema().WithMinimum(ptr(5.0)).WithExclusiveMinimum(ptr(2.0)).WithMaximum(ptr(6.0)).WithExclusiveMaximum(ptr(8.0)),
+			`{"type":"number","minimum":5,"maximum":6}`},
+		{"inclusive only", NumberSchema().WithMinimum(ptr(0.0)),
+			`{"type":"number","minimum":0}`},
+		{"nested", ObjectSchema(map[string]SchemaObject{"n": NumberSchema().WithExclusiveMinimum(ptr(0.0))}),
+			`{"type":"object","properties":{"n":{"type":"number","minimum":0,"exclusiveMinimum":true}}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) { assertJSON(t, tc.schema, tc.want) })
+	}
+}
+
+// Decoding reads exclusive bounds in the OpenAPI 3.0.3 and 3.1 forms.
+func TestExclusiveBoundsDecode(t *testing.T) {
+	for doc, want := range map[string]SchemaObject{
+		`{"minimum":1,"exclusiveMinimum":true,"maximum":9,"exclusiveMaximum":false}`: {Minimum: nil, ExclusiveMinimum: ptr(1.0), Maximum: ptr(9.0)},
+		`{"exclusiveMinimum":1,"exclusiveMaximum":9}`:                                {ExclusiveMinimum: ptr(1.0), ExclusiveMaximum: ptr(9.0)},
+		`{"minimum":0,"maximum":5}`:                                                  {Minimum: ptr(0.0), Maximum: ptr(5.0)},
+	} {
+		var got SchemaObject
+		if err := json.Unmarshal([]byte(doc), &got); err != nil {
+			t.Fatalf("%s: %v", doc, err)
+		}
+		if fmt.Sprint(deref(got.Minimum), deref(got.ExclusiveMinimum), deref(got.Maximum), deref(got.ExclusiveMaximum)) !=
+			fmt.Sprint(deref(want.Minimum), deref(want.ExclusiveMinimum), deref(want.Maximum), deref(want.ExclusiveMaximum)) {
+			t.Errorf("%s: got min=%v exclMin=%v max=%v exclMax=%v", doc, deref(got.Minimum), deref(got.ExclusiveMinimum), deref(got.Maximum), deref(got.ExclusiveMaximum))
+		}
+	}
+	var bad SchemaObject
+	if err := json.Unmarshal([]byte(`{"exclusiveMinimum":"x"}`), &bad); err == nil {
+		t.Error("a string exclusiveMinimum decoded")
+	}
+
+	// A schema survives a round trip through its JSON form.
+	original := NumberSchema().WithExclusiveMinimum(ptr(0.0)).WithMaximum(ptr(10.0))
+	b, err := json.Marshal(original)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var restored SchemaObject
+	if err := json.Unmarshal(b, &restored); err != nil {
+		t.Fatal(err)
+	}
+	again, _ := json.Marshal(restored)
+	if string(again) != string(b) {
+		t.Errorf("round trip changed the schema: %s, then %s", b, again)
+	}
+}
+
+func deref(p *float64) any {
+	if p == nil {
+		return nil
+	}
+	return *p
 }
 
 func TestObjectConstraints(t *testing.T) {
@@ -910,5 +980,30 @@ func assertContains(t *testing.T, haystack, needle string) {
 	}
 	if !found {
 		t.Errorf("JSON does not contain %q\nFull JSON: %s", needle, haystack)
+	}
+}
+
+func TestAuditContentBuildersCopyTheMap(t *testing.T) {
+	base := JSONResponse("ok", StringSchema())
+	withText := base.WithJSONContent(IntegerSchema())
+	if base.Content["application/json"].Schema.Type != "string" {
+		t.Fatalf("WithJSONContent changed the response it was called on: %+v", base.Content)
+	}
+	if withText.Content["application/json"].Schema.Type != "integer" {
+		t.Fatalf("WithJSONContent result: %+v", withText.Content)
+	}
+
+	body := JSONRequestBody(StringSchema())
+	form := body.WithFormURLEncodedContent(StringSchema())
+	multi := body.WithMultipartContent(StringSchema())
+	json2 := body.WithJSONContent(IntegerSchema())
+	if len(body.Content) != 1 || body.Content["application/json"].Schema.Type != "string" {
+		t.Fatalf("the request body builders changed the body they were called on: %+v", body.Content)
+	}
+	if len(form.Content) != 2 || len(multi.Content) != 2 || len(json2.Content) != 1 {
+		t.Fatalf("form %d, multipart %d, json %d media types", len(form.Content), len(multi.Content), len(json2.Content))
+	}
+	if _, ok := form.Content["multipart/form-data"]; ok {
+		t.Fatal("WithMultipartContent on the base body reached the form body")
 	}
 }

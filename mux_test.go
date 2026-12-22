@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"errors"
+	"fmt"
 	"net/http"
 	"testing"
 
@@ -456,6 +457,55 @@ func TestRouteMetaIsPerMethod(t *testing.T) {
 		}
 		if resp.Code() != 200 || resp.BodyString() != meta {
 			t.Errorf("%s /items: This() gave %d %q, want %q", method, resp.Code(), resp.BodyString(), meta)
+		}
+	}
+}
+
+// Audit API-10: Filter keeps every method of a path that passes, not only the
+// last one visited.
+func TestAuditMetaFilterKeepsEveryMethod(t *testing.T) {
+	r := NewRouter()
+	h := func(c Context) error { return nil }
+	r.Get("/items", RouteOptions{Meta: "get", Handler: h})
+	r.Post("/items", RouteOptions{Meta: "post", Handler: h})
+	r.Delete("/items", RouteOptions{Meta: "delete", Handler: h})
+	r.Get("/other", RouteOptions{Meta: "other", Handler: h})
+	got := r.Meta().Filter(func(path, method string) bool { return path == "/items" && method != "delete" })
+	if len(got) != 1 || len(got["/items"]) != 2 || got["/items"]["get"] != "get" || got["/items"]["post"] != "post" {
+		t.Errorf("Filter = %v", got)
+	}
+}
+
+// Audit API-10: Inject renders a handler's panic through the error handler,
+// falls back to the generic 500 when that panics too, and, as live dispatch
+// does, never returns a panicked context to the pool.
+func TestAuditInjectPanics(t *testing.T) {
+	for _, handlerPanics := range []bool{false, true} {
+		r := NewRouter()
+		r.UseErrorHandler(func(err error, c Context) {
+			if handlerPanics {
+				panic("error handler boom")
+			}
+			_ = c.SendString(555, "handled")
+		})
+		var captured *context
+		handler := RouteOptions{Handler: func(c Context) error {
+			captured = c.(*context)
+			panic("boom")
+		}}
+		resp, err := r.Inject(InjectOptions{Method: "GET", Path: "/x", Handler: &handler})
+		if err == nil {
+			t.Fatal("no error")
+		}
+		want := "555 handled"
+		if handlerPanics {
+			want = "500 " + string(genericInternalErrorBody)
+		}
+		if got := fmt.Sprint(resp.StatusCode, " ", string(resp.Body)); got != want {
+			t.Errorf("error handler panics %v: %q, want %q", handlerPanics, got, want)
+		}
+		if n := captured.refs.Load(); n != 1 {
+			t.Errorf("error handler panics %v: panicked context released (refs %d)", handlerPanics, n)
 		}
 	}
 }

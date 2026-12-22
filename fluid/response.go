@@ -1,5 +1,7 @@
 package fluid
 
+import "maps"
+
 // ResponseObject represents an OpenAPI 3.0.3 Response Object.
 // See: https://spec.openapis.org/oas/v3.0.3#response-object
 type ResponseObject struct {
@@ -81,6 +83,8 @@ func (r ResponseObject) WithContent(content map[string]MediaTypeObject) Response
 
 // WithJSONContent is a convenience that sets application/json content.
 func (r ResponseObject) WithJSONContent(schema SchemaObject) ResponseObject {
+	// A copy, so the value this one was made from keeps its content.
+	r.Content = maps.Clone(r.Content)
 	if r.Content == nil {
 		r.Content = make(map[string]MediaTypeObject)
 	}

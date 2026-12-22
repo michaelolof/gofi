@@ -14,16 +14,7 @@ func IsCIDR(c ValidatorContext) func(val any) error {
 
 	switch kind {
 	case reflect.Invalid:
-		return func(val any) error {
-			kind = reflect.TypeOf(val).Kind()
-			if kind != reflect.Invalid {
-				tempC := c
-				tempC.Kind = kind
-				return IsCIDR(tempC)(val)
-			} else {
-				return invalidErr
-			}
-		}
+		return byValueKind(c, IsCIDR, invalidErr)
 	case reflect.String:
 		return func(val any) error {
 			v, ok := val.(string)
@@ -47,16 +38,7 @@ func IsCIDRv4(c ValidatorContext) func(val any) error {
 
 	switch kind {
 	case reflect.Invalid:
-		return func(val any) error {
-			kind = reflect.TypeOf(val).Kind()
-			if kind != reflect.Invalid {
-				tempC := c
-				tempC.Kind = kind
-				return IsCIDRv4(tempC)(val)
-			} else {
-				return invalidErr
-			}
-		}
+		return byValueKind(c, IsCIDRv4, invalidErr)
 	case reflect.String:
 		return func(val any) error {
 			v, ok := val.(string)
@@ -64,13 +46,16 @@ func IsCIDRv4(c ValidatorContext) func(val any) error {
 				return invalidErr
 			}
 			ip, net, err := net.ParseCIDR(v)
+			if err != nil {
+				return err
+			}
 			if ip.To4() == nil {
 				return errors.New("invalid CIDRv4 value. value must be a IPv4 address")
 			}
 			if !net.IP.Equal(ip) {
 				return errors.New("invalid CIDR value. ip and x values don't match")
 			}
-			return err
+			return nil
 		}
 	default:
 		return func(val any) error {
@@ -86,16 +71,7 @@ func IsCIDRv6(c ValidatorContext) func(val any) error {
 
 	switch kind {
 	case reflect.Invalid:
-		return func(val any) error {
-			kind = reflect.TypeOf(val).Kind()
-			if kind != reflect.Invalid {
-				tempC := c
-				tempC.Kind = kind
-				return IsCIDRv6(tempC)(val)
-			} else {
-				return invalidErr
-			}
-		}
+		return byValueKind(c, IsCIDRv6, invalidErr)
 	case reflect.String:
 		return func(val any) error {
 			v, ok := val.(string)
@@ -104,11 +80,14 @@ func IsCIDRv6(c ValidatorContext) func(val any) error {
 			}
 
 			ip, _, err := net.ParseCIDR(v)
+			if err != nil {
+				return err
+			}
 			if ip.To4() != nil {
 				return errors.New("invalid CIDRv6 value. value must be a IPv6 address")
 			}
 
-			return err
+			return nil
 		}
 	default:
 		return func(val any) error {
@@ -124,16 +103,7 @@ func IsMAC(c ValidatorContext) func(val any) error {
 
 	switch kind {
 	case reflect.Invalid:
-		return func(val any) error {
-			kind = reflect.TypeOf(val).Kind()
-			if kind != reflect.Invalid {
-				tempC := c
-				tempC.Kind = kind
-				return IsMAC(tempC)(val)
-			} else {
-				return invalidStr
-			}
-		}
+		return byValueKind(c, IsMAC, invalidStr)
 	case reflect.String:
 		return func(val any) error {
 			v, ok := val.(string)
@@ -152,14 +122,11 @@ func IsMAC(c ValidatorContext) func(val any) error {
 
 // Validates if a value is a resolvable tcp4 address.
 func IsTCP4AddrResolvable(c ValidatorContext) func(val any) error {
-	kind := c.Kind
 	invalidStr := errors.New("invalid tcp4 address. value must be a string")
+	ip4 := IsIP4Addr(c)
 
 	return func(val any) error {
-		tempC := c
-		tempC.Kind = kind
-		err := IsIP4Addr(tempC)(val)
-		if err != nil {
+		if err := ip4(val); err != nil {
 			return err
 		}
 
@@ -168,21 +135,18 @@ func IsTCP4AddrResolvable(c ValidatorContext) func(val any) error {
 			return invalidStr
 		}
 
-		_, err = net.ResolveTCPAddr("tcp4", v)
+		_, err := net.ResolveTCPAddr("tcp4", v)
 		return err
 	}
 }
 
 // Validates if a value is a resolvable tcp6 address.
 func IsTCP6AddrResolvable(c ValidatorContext) func(val any) error {
-	kind := c.Kind
 	invalidStr := errors.New("invalid tcp6 address. value must be a string")
+	ip6 := IsIP6Addr(c)
 
 	return func(val any) error {
-		tempC := c
-		tempC.Kind = kind
-		err := IsIP6Addr(tempC)(val)
-		if err != nil {
+		if err := ip6(val); err != nil {
 			return err
 		}
 
@@ -190,29 +154,26 @@ func IsTCP6AddrResolvable(c ValidatorContext) func(val any) error {
 		if !ok {
 			return invalidStr
 		}
-		_, err = net.ResolveTCPAddr("tcp6", v)
+		_, err := net.ResolveTCPAddr("tcp6", v)
 
 		return err
 	}
 }
 
-// Validates if a value is a resolvable tcp address.
+// Validates if a value is a resolvable tcp address: an IPv4 or IPv6 address
+// with a port.
 func IsTCPAddrResolvable(c ValidatorContext) func(val any) error {
-	kind := c.Kind
-	return func(val any) error {
-		tempC := c
-		tempC.Kind = kind
-		if err := IsIP4Addr(tempC)(val); err != nil {
-			return err
-		}
+	invalid := errors.New("invalid tcp address value")
+	ip4, ip6 := IsIP4Addr(c), IsIP6Addr(c)
 
-		if err := IsIP6Addr(tempC)(val); err != nil {
-			return err
+	return func(val any) error {
+		if ip4(val) != nil && ip6(val) != nil {
+			return invalid
 		}
 
 		v, ok := val.(string)
 		if !ok {
-			return errors.New("invalid tcp address value")
+			return invalid
 		}
 		_, err := net.ResolveTCPAddr("tcp", v)
 
@@ -222,11 +183,10 @@ func IsTCPAddrResolvable(c ValidatorContext) func(val any) error {
 
 // Validates if a value is a resolvable udp4 address.
 func IsUDP4AddrResolvable(c ValidatorContext) func(val any) error {
-	kind := c.Kind
+	ip4 := IsIP4Addr(c)
+
 	return func(val any) error {
-		tempC := c
-		tempC.Kind = kind
-		if err := IsIP4Addr(tempC)(val); err != nil {
+		if err := ip4(val); err != nil {
 			return err
 		}
 
@@ -242,11 +202,10 @@ func IsUDP4AddrResolvable(c ValidatorContext) func(val any) error {
 
 // Validates if a value is a resolvable udp6 address.
 func IsUDP6AddrResolvable(c ValidatorContext) func(val any) error {
-	kind := c.Kind
+	ip6 := IsIP6Addr(c)
+
 	return func(val any) error {
-		tempC := c
-		tempC.Kind = kind
-		if err := IsIP6Addr(tempC)(val); err != nil {
+		if err := ip6(val); err != nil {
 			return err
 		}
 
@@ -260,23 +219,20 @@ func IsUDP6AddrResolvable(c ValidatorContext) func(val any) error {
 	}
 }
 
-// Validates if a value is a resolvable udp address.
+// Validates if a value is a resolvable udp address: an IPv4 or IPv6 address
+// with a port.
 func IsUDPAddrResolvable(c ValidatorContext) func(val any) error {
-	kind := c.Kind
-	return func(val any) error {
-		tempC := c
-		tempC.Kind = kind
-		if err := IsIP4Addr(tempC)(val); err != nil {
-			return err
-		}
+	invalid := errors.New("invalid udp address value")
+	ip4, ip6 := IsIP4Addr(c), IsIP6Addr(c)
 
-		if err := IsIP6Addr(tempC)(val); err != nil {
-			return err
+	return func(val any) error {
+		if ip4(val) != nil && ip6(val) != nil {
+			return invalid
 		}
 
 		v, ok := val.(string)
 		if !ok {
-			return errors.New("invalid udp address value")
+			return invalid
 		}
 
 		_, err := net.ResolveUDPAddr("udp", v)
@@ -292,16 +248,7 @@ func IsUnixAddrResolvable(c ValidatorContext) func(val any) error {
 
 	switch kind {
 	case reflect.Invalid:
-		return func(val any) error {
-			kind = reflect.TypeOf(val).Kind()
-			if kind != reflect.Invalid {
-				tempC := c
-				tempC.Kind = kind
-				return IsUnixAddrResolvable(tempC)(val)
-			} else {
-				return invalidStr
-			}
-		}
+		return byValueKind(c, IsUnixAddrResolvable, invalidStr)
 	case reflect.String:
 		return func(val any) error {
 			v, ok := val.(string)
@@ -325,16 +272,7 @@ func IsFQDN(c ValidatorContext) func(val any) error {
 
 	switch kind {
 	case reflect.Invalid:
-		return func(val any) error {
-			kind = reflect.TypeOf(val).Kind()
-			if kind != reflect.Invalid {
-				tempC := c
-				tempC.Kind = kind
-				return IsFQDN(tempC)(val)
-			} else {
-				return invalidStr
-			}
-		}
+		return byValueKind(c, IsFQDN, invalidStr)
 	case reflect.String:
 		return func(val any) error {
 			v, ok := val.(string)
@@ -358,23 +296,16 @@ func IsFQDN(c ValidatorContext) func(val any) error {
 	}
 }
 
-// Checks whether a value is Hostname RFC 952
+// Checks whether a value is a hostname as RFC 952 defines it: dot-separated
+// labels that start with a letter, such as "localhost" or "api.example.com".
 func IsHostnameRFC952(c ValidatorContext) func(val any) error {
 	kind := c.Kind
 	invalidStr := errors.New("invalid hostname value. value must be a string")
+	invalid := errors.New("invalid hostname value")
 
 	switch kind {
 	case reflect.Invalid:
-		return func(val any) error {
-			kind = reflect.TypeOf(val).Kind()
-			if kind != reflect.Invalid {
-				tempC := c
-				tempC.Kind = kind
-				return IsHostnameRFC952(tempC)(val)
-			} else {
-				return invalidStr
-			}
-		}
+		return byValueKind(c, IsHostnameRFC952, invalidStr)
 	case reflect.String:
 		return func(val any) error {
 			v, ok := val.(string)
@@ -382,13 +313,13 @@ func IsHostnameRFC952(c ValidatorContext) func(val any) error {
 				return invalidStr
 			}
 			if v == "" {
-				return errors.New("invalid FQDN value. value cannot be empty")
+				return errors.New("invalid hostname value. value cannot be empty")
 			}
 
-			if FqdnRegexRFC1123.MatchString(v) {
+			if HostnameRegexRFC952.MatchString(v) {
 				return nil
 			} else {
-				return invalidStr
+				return invalid
 			}
 		}
 	default:
@@ -406,16 +337,7 @@ func IsHostnamePort(c ValidatorContext) func(val any) error {
 
 	switch kind {
 	case reflect.Invalid:
-		return func(val any) error {
-			kind = reflect.TypeOf(val).Kind()
-			if kind != reflect.Invalid {
-				tempC := c
-				tempC.Kind = kind
-				return IsHostnamePort(tempC)(val)
-			} else {
-				return invalidStr
-			}
-		}
+		return byValueKind(c, IsHostnamePort, invalidStr)
 	case reflect.String:
 		return func(val any) error {
 			v, ok := val.(string)
@@ -457,16 +379,7 @@ func IsHostnameRFC1123(c ValidatorContext) func(val any) error {
 
 	switch kind {
 	case reflect.Invalid:
-		return func(val any) error {
-			kind = reflect.TypeOf(val).Kind()
-			if kind != reflect.Invalid {
-				tempC := c
-				tempC.Kind = kind
-				return IsHostnameRFC1123(tempC)(val)
-			} else {
-				return invalidStr
-			}
-		}
+		return byValueKind(c, IsHostnameRFC1123, invalidStr)
 	case reflect.String:
 		return func(val any) error {
 			v, ok := val.(string)

@@ -178,9 +178,11 @@ names are what Gofi reads; they are not optional naming choices.
 | `Request.Cookie` | Request cookies |
 | `Request.Body` | Request body |
 | `Ok`, `Created`, `Accepted`, `NoContent`, `BadRequest`, `NotFound`, ... | Response for that exact status |
-| `Err` | Response for any 4xx or 5xx status without its own field |
+| `ClientError`, `ServerError` | Response for any 4xx, or any 5xx, status without its own field |
+| `Err` | Response for any 4xx or 5xx status without its own field or a `ClientError` or `ServerError` field |
 
 Each response field holds `Header`, `Cookie` and `Body` blocks, all optional.
+A field with none, such as `NoContent struct{}`, is a response without a body.
 
 ### The shared schemas package
 
@@ -236,9 +238,10 @@ type ErrBody struct {
 - **SCH-6 (SHOULD)** Declare `content-type` in `Request.Header` only for
   bodies that are not JSON (`application/x-www-form-urlencoded`,
   `multipart/form-data`, or your own body parser), with the value in a
-  `default` tag. The declared type picks the body parser and is what the
-  OpenAPI document shows. With none declared, Gofi assumes JSON and falls back
-  to the request's own `Content-Type` header. Such a route therefore also
+  `default` tag. A declared type, `application/json` included, picks the body
+  parser whatever the request's `Content-Type` says, and is what the OpenAPI
+  document shows. With none declared, Gofi uses the request's own
+  `Content-Type` header, and JSON when it has none. Such a route therefore also
   accepts form and multipart bodies, which a browser sends from another site
   without a CORS preflight, so a JSON body is not CSRF protection: routes
   authenticated by cookies use `gofimw.CSRF`.
@@ -299,7 +302,9 @@ type ErrBody struct {
   ``Status string `json:"status" validate:"required" default:"success"` ``. That
   includes a pointer, and a `time.Time`, whose default is text in the field's
   layout. In a JSON body, a field sent as `null` counts as missing, so its
-  default applies. A default that doesn't parse panics when the route is
+  default applies, and an empty JSON body is read as `{}` (a pointer `Body`
+  stays nil instead). In a form or multipart body, and in an empty pointer
+  `Body`, a default never satisfies `required` or `present`. A default that doesn't parse panics when the route is
   registered.
 
 ### Custom specs

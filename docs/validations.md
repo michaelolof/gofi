@@ -63,7 +63,13 @@ if err != nil {
 }
 ```
 
-Selective validation and binding maintain backward compatibility while improving performance.
+Only the parts you name are validated. Headers, queries, paths and cookies you
+leave out are neither validated nor bound. The body is the exception: when you
+leave out `gofi.Body`, `ValidateAndBind` still decodes the request body into the
+result, but runs none of its `validate` rules, so a body field can arrive empty
+or invalid. A body that fails to decode is skipped without an error. Name
+`gofi.Body` whenever the handler relies on body fields. `gofi.Validate` without
+`gofi.Body` doesn't read the body at all.
 
 ## Supported Validators
 
@@ -92,13 +98,17 @@ which also accept your custom rules.
 | **`len`** | Exact length (string/array/slice) or value (number). | `validate:"len=5"` |
 | **`min`** | Minimum length (string/array/slice), number of entries (map) or value (number). | `validate:"min=5"` |
 | **`max`** | Maximum length (string/array/slice), number of entries (map) or value (number). | `validate:"max=10"` |
-| **`eq`** | Equals (==). | `validate:"eq=10"` |
-| **`ne`** | Not Equals (!=). | `validate:"ne=0"` |
+| **`eq`** | Equals. A string must equal the parameter exactly (case-sensitive), a number must equal its value, and a slice, array or map must have that many elements. To check a string's length, use `len`. | `validate:"eq=admin"`, `validate:"eq=10"` |
+| **`ne`** | Not equal: the same comparison as `eq`, inverted. | `validate:"ne=root"`, `validate:"ne=0"` |
 | **`gt`** | Greater Than (>). | `validate:"gt=10"` |
 | **`lt`** | Less Than (<). | `validate:"lt=10"` |
 | **`gte`** | Greater Than or Equal (>=). | `validate:"gte=10"` |
 | **`lte`** | Less Than or Equal (<=). | `validate:"lte=10"` |
-| **`oneof`** | Value must be one of the specified options (space separated). | `validate:"oneof=red green blue"` |
+| **`oneof`** | Value must be one of the specified options (space separated). On a number or bool field the options are read as that type, so `oneof=1 2 3` works on an `int`; an option that isn't a number of the field's type, such as `oneof=1 2 300` on an `int8` or `oneof=NaN` on a `float64`, panics when the route is registered. An empty or zero value passes; add `required` to reject it. | `validate:"oneof=red green blue"` |
+
+`len`, `min`, `max`, `gt`, `lt`, `gte` and `lte` take one finite number. Anything else, `NaN` and
+`Inf` included, panics when the route is registered; called through `validators.Validate`, such a
+rule fails every value.
 
 ### String & Text Content
 | Tag | Description |
@@ -117,10 +127,10 @@ which also accept your custom rules.
 | **`uppercase`** | Must be uppercase. |
 | **`contains`** | Must contain substring. |
 | **`containsany`** | Must contain at least one of the characters in the param. |
-| **`containsrune`** | Must contain the rune. |
+| **`containsrune`** | Must contain the rune, given as one character: `containsrune=@`. |
 | **`excludes`** | Must not contain substring. |
 | **`excludesall`** | Must not contain any of the characters. |
-| **`excludesrune`** | Must not contain the rune. |
+| **`excludesrune`** | Must not contain the rune, given as one character: `excludesrune=@`. |
 | **`startswith`** | Must start with substring. |
 | **`endswith`** | Must end with substring. |
 
@@ -153,22 +163,26 @@ which also accept your custom rules.
 | **`cidrv4`** | Valid IPv4 CIDR notation. |
 | **`cidrv6`** | Valid IPv6 CIDR notation. |
 | **`mac`** | Valid MAC address. |
-| **`hostname`** | Valid Hostname (RFC 952). |
+| **`hostname`** | Valid hostname (RFC 952): dot-separated labels that start with a letter, such as `localhost` or `api.example.com`. |
 | **`hostname_rfc1123`**| Valid Hostname (RFC 1123). |
 | **`hostname_port`** | Valid Hostname and Port. |
 | **`fqdn`** | Full Qualified Domain Name. |
-| **`tcp_addr`** | Resolvable TCP address. |
+| **`tcp_addr`** | Resolvable TCP address: an IPv4 or IPv6 address with a port, such as `127.0.0.1:80` or `[::1]:80`. |
 | **`tcp4_addr`** | Resolvable TCP4 address. |
 | **`tcp6_addr`** | Resolvable TCP6 address. |
-| **`udp_addr`** | Resolvable UDP address. |
+| **`udp_addr`** | Resolvable UDP address: an IPv4 or IPv6 address with a port. |
 | **`udp4_addr`** | Resolvable UDP4 address. |
 | **`udp6_addr`** | Resolvable UDP6 address. |
 | **`unix_addr`** | Resolvable Unix address. |
 | **`uri`** | Valid URI. |
-| **`url`** | Valid URL. |
-| **`http_url`** | Valid HTTP/HTTPS URL. |
+| **`url`** | Absolute URL with any scheme, including `javascript:`, `mailto:` and `file:` URLs. |
+| **`http_url`** | Absolute `http` or `https` URL with a host. |
 | **`fileUrl`** | Valid File URL. |
 | **`urn_rfc2141`** | Valid URN (RFC 2141). |
+
+> **Security:** `url` accepts `javascript:alert(1)` and `file:///etc/passwd`.
+> For a link you render, a redirect target or a URL your server fetches, use
+> `http_url`, which accepts only `http` and `https` URLs with a host.
 
 ### Identifiers
 | Tag | Description |
@@ -205,14 +219,21 @@ which also accept your custom rules.
 | :--- | :--- |
 | **`datetime`** | Parses as valid datatime. |
 | **`timezone`** | Valid timezone. |
-| **`cron`** | Valid cron expression. |
+| **`cron`** | Valid cron expression: 5 to 7 fields of numbers, `*`, lists (`1,15`), ranges (`1-5`) and steps (`*/5`), or a descriptor such as `@daily` or `@every 1h`. The whole value must be the expression. |
 
 ### File System
 | Tag | Description |
 | :--- | :--- |
-| **`file`** | Valid file path that exists. |
-| **`dir`** | Valid directory path that exists. |
+| **`file`** | Path of an existing file (not a directory) on the machine running the check. |
+| **`dir`** | Path of an existing directory on the machine running the check. |
 | **`filepath`** | Valid file path characters. |
+
+> **Security:** `file` and `dir` look the path up on your server's filesystem.
+> Use them only on trusted, local input, such as configuration checked with
+> `validators.ValidateStruct`. Never put them on request or WebSocket fields:
+> whether a client's path passes tells the client whether it exists on your
+> server. Their errors never include the path or the operating system's error,
+> and a missing path fails with the same error as a path of the wrong type.
 
 ### Color
 - `hexcolor` - Valid Hex color
@@ -226,7 +247,7 @@ which also accept your custom rules.
 - `btc_addr` - Valid Bitcoin address
 - `btc_addr_bech32` - Valid Bitcoin Bech32 address
 - `eth_addr` - Valid Ethereum address
-- `luhn_checksum` - Valid Luhn Checksum
+- `luhn_checksum` - Valid Luhn checksum (an empty value fails)
 
 ### Geo & Location
 - `latitude` - Valid Latitude
@@ -240,7 +261,7 @@ which also accept your custom rules.
 
 ### Miscellaneous
 - `boolean` - String "true"/"false" or boolean
-- `isdefault` - Sets a default value if empty
+- `isdefault` - Value must be the zero value for its type (`""`, `0`, `false`, an empty list, or missing). It never sets a value; use the `default` tag for that
 - `e164` - Valid E.164 phone number format
 
 ## Presence and Zero-Value Validation
@@ -379,13 +400,21 @@ func checkEmail(email string) error {
 func main() {
     err := validators.Validate("not-an-email", "email")
     if err != nil {
-        fmt.Println(err) // "validation failed..."
+        fmt.Println(err) // invalid email value
     }
 }
 ```
 
+Every rule in the string is checked before any runs, as when a route is
+registered: an unknown rule, or `omitempty` combined with `required` or
+`present`, is an error whatever the value. `required,allow_zero` accepts a zero
+value but not a missing one, as on request fields.
+
 ### `ValidateStruct(s any) error`
-Validates a struct's fields based on `validate` tags.
+Validates a struct's fields based on `validate` tags. Unexported fields are
+skipped. Fields promoted from an embedded struct are checked like the struct's
+own; when an embedded pointer is nil, its fields have no value, so only their
+`required` and `present` rules can fail.
 
 ```go
 type Config struct {
@@ -394,9 +423,10 @@ type Config struct {
 }
 
 func loadConfig() error {
-    cfg := Config{Port: 80, Host: "localhost"}
-    
-    // Validates the struct custom logic
+    cfg := Config{Port: 8080, Host: "localhost"}
+
+    // Passes. With Port: 80 it returns
+    // "field 'Port': value must be equal or greater than minimum limit of 1024.000000".
     if err := validators.ValidateStruct(&cfg); err != nil {
         return err
     }

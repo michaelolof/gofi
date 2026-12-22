@@ -12,6 +12,7 @@ import (
 )
 
 func (c *context) Send(code int, obj any) error {
+	c.commitWriter()
 	if c.rules() == nil {
 		return newErrReport(ResponseErr, schemaBody, "", "required", errors.New("schema not properly registered to route handler"))
 	}
@@ -21,7 +22,9 @@ func (c *context) Send(code int, obj any) error {
 		return err
 	}
 
+	// A block with nothing in it (NoContent struct{}) sends only its status.
 	if len(rules) == 0 {
+		c.fctx.Response.SetStatusCode(code)
 		return nil
 	}
 
@@ -51,7 +54,7 @@ func (c *context) Send(code int, obj any) error {
 	contentType := c.rules().respContent(code)
 	sz, err := c.serverOpts.getSerializer(contentType)
 	if err != nil {
-		return newErrReport(RequestErr, schemaBody, string(contentType), "required", err)
+		return newErrReport(ResponseErr, schemaBody, string(contentType), "required", err)
 	}
 
 	var bdef RuleDef
@@ -132,7 +135,7 @@ func (c *context) validateAndEncodeHeaders(rules ruleDefMap, headers reflect.Val
 
 		hf := headers.FieldByName(val.fieldName)
 		if !hf.IsValid() {
-			if val.required {
+			if val.required || val.present {
 				if c.headerAlreadyWritten(key) {
 					continue
 				}
@@ -149,7 +152,7 @@ func (c *context) validateAndEncodeHeaders(rules ruleDefMap, headers reflect.Val
 			if val.spec == nil {
 				if hf.IsNil() {
 					if val.defVal == nil {
-						if val.required && !c.headerAlreadyWritten(key) {
+						if (val.required || val.present) && !c.headerAlreadyWritten(key) {
 							if err := runValidation(nil, ResponseErr, schemaHeaders, key, val.rules); err != nil {
 								return err
 							}
@@ -174,7 +177,7 @@ func (c *context) validateAndEncodeHeaders(rules ruleDefMap, headers reflect.Val
 			sv, ok := specHeaderValue(hf, val)
 			// A nil pointer has no value to encode, the same as a missing field.
 			if !ok {
-				if val.required && !c.headerAlreadyWritten(key) {
+				if (val.required || val.present) && !c.headerAlreadyWritten(key) {
 					if err := runValidation(nil, ResponseErr, schemaHeaders, key, val.rules); err != nil {
 						return err
 					}
@@ -239,7 +242,7 @@ func (c *context) validateAndEncodeHeaders(rules ruleDefMap, headers reflect.Val
 
 				// A nil pointer writes nothing, and only the presence rules apply.
 				if isNil {
-					if val.required {
+					if val.required || val.present {
 						if err := runValidation(nil, ResponseErr, schemaHeaders, key, val.rules); err != nil {
 							return err
 						}
@@ -261,11 +264,11 @@ func (c *context) validateAndEncodeHeaders(rules ruleDefMap, headers reflect.Val
 	return nil
 }
 
-// setSchemaHeader writes a schema-defined response header, rejecting names
-// and values that contain CR, LF or NUL.
+// setSchemaHeader writes a schema-defined response header, rejecting a name
+// that isn't a token and a value that holds a control byte.
 func (c *context) setSchemaHeader(key, val string) error {
-	if !validHeaderField(key) || !validHeaderField(val) {
-		return newErrReport(ResponseErr, schemaHeaders, key, "header", errors.New("header contains CR, LF or NUL"))
+	if !validHeaderName(key) || !validHeaderValue(val) {
+		return newErrReport(ResponseErr, schemaHeaders, key, "header", errors.New("invalid header name or value"))
 	}
 	c.fctx.Response.Header.Set(key, val)
 	return nil
@@ -325,7 +328,7 @@ func (c *context) validateAndEncodeCookie(rules ruleDefMap, cookies reflect.Valu
 	}
 
 	if !cookies.IsValid() {
-		return newErrReport(ResponseErr, schemaCookies, "", "invalid_error", errors.New("headers object is invalid"))
+		return newErrReport(ResponseErr, schemaCookies, "", "invalid_error", errors.New("cookies object is invalid"))
 	}
 
 	if s, ok := cookies.Interface().(cookieSetter); ok {
@@ -335,7 +338,7 @@ func (c *context) validateAndEncodeCookie(rules ruleDefMap, cookies reflect.Valu
 	for key, val := range ruleProps {
 		cf := cookies.FieldByName(val.fieldName)
 		if !cf.IsValid() {
-			if val.required {
+			if val.required || val.present {
 				if c.cookieAlreadyWritten(key) {
 					continue
 				}
@@ -347,12 +350,22 @@ func (c *context) validateAndEncodeCookie(rules ruleDefMap, cookies reflect.Valu
 		}
 
 		cv := cf.Interface()
-		// A pointer writes the value it points to, and a nil one writes nothing.
+		// A pointer writes the value it points to. A nil one writes its
+		// default, or else nothing, and only the presence rules apply.
 		if cf.Kind() == reflect.Pointer && utils.IsPrimitiveKind(val.kind) {
 			if cf.IsNil() {
-				continue
+				if val.defVal == nil {
+					if (val.required || val.present) && !c.cookieAlreadyWritten(key) {
+						if rule, err := checkPresence(val.rules); err != nil {
+							return newErrReport(ResponseErr, schemaCookies, key, rule, err)
+						}
+					}
+					continue
+				}
+				cv = val.defVal
+			} else {
+				cv = cf.Elem().Interface()
 			}
-			cv = cf.Elem().Interface()
 		}
 		switch true {
 		case utils.IsPrimitiveKind(val.kind):
@@ -382,19 +395,16 @@ func (c *context) validateAndEncodeCookie(rules ruleDefMap, cookies reflect.Valu
 					continue
 				}
 
-				var cookV string
-				if cook != nil {
-					cookV = cook.Value
-				}
-
-				err := runValidation(cookV, ResponseErr, schemaCookies, key, val.rules)
-				if err != nil {
-					return err
-				}
-
-				// A nil cookie writes nothing.
+				// A nil cookie writes nothing, and only the presence rules apply.
 				if cook == nil {
+					if rule, err := checkPresence(val.rules); err != nil {
+						return newErrReport(ResponseErr, schemaCookies, key, rule, err)
+					}
 					continue
+				}
+
+				if err := runValidation(cook.Value, ResponseErr, schemaCookies, key, val.rules); err != nil {
+					return err
 				}
 				if err := c.addSchemaCookie(key, cook); err != nil {
 					return err
@@ -409,14 +419,16 @@ func (c *context) validateAndEncodeCookie(rules ruleDefMap, cookies reflect.Valu
 					continue
 				}
 
-				err := runValidation(cook.Value, ResponseErr, schemaCookies, key, val.rules)
-				if err != nil {
-					return err
+				// A zero cookie writes nothing, and only the presence rules apply.
+				if cf.IsZero() {
+					if rule, err := checkPresence(val.rules); err != nil {
+						return newErrReport(ResponseErr, schemaCookies, key, rule, err)
+					}
+					continue
 				}
 
-				// A zero cookie writes nothing.
-				if cf.IsZero() {
-					continue
+				if err := runValidation(cook.Value, ResponseErr, schemaCookies, key, val.rules); err != nil {
+					return err
 				}
 				if err := c.addSchemaCookie(key, &cook); err != nil {
 					return err

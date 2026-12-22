@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"hash/crc32"
+	"strings"
 
 	"github.com/michaelolof/gofi"
 )
@@ -22,7 +23,12 @@ var ETagConfigDefault = ETagConfig{
 	Weak: false,
 }
 
-// ETag creates a new middleware handler
+// ETag creates a new middleware handler. It tags buffered 200 responses to
+// GET and HEAD requests and answers 304 when an If-None-Match header matches
+// the tag, using the weak comparison of RFC 9110 section 13.1.2: W/ prefixes
+// are ignored on both sides, every If-None-Match header and every tag in its
+// list is checked, and "*" matches any tagged response. When the chain returns
+// an error, the response is left alone for the router's error handler.
 func ETag(config ...ETagConfig) gofi.MiddlewareFunc {
 	// Set default config
 	cfg := ETagConfigDefault
@@ -38,8 +44,12 @@ func ETag(config ...ETagConfig) gofi.MiddlewareFunc {
 			return c.Next()
 		}
 
-		// Proceed to handler
-		err := c.Next()
+		// Proceed to handler. An error has not been rendered yet: the router's
+		// error handler replaces the response, so neither tag it nor turn it
+		// into a 304.
+		if err := c.Next(); err != nil {
+			return err
+		}
 
 		// Get response body and compute ETag
 		fctx := c.Request().Context()
@@ -48,13 +58,13 @@ func ETag(config ...ETagConfig) gofi.MiddlewareFunc {
 		// Mostly check 200 OK since we don't need to tag errors typically.
 		// Streamed bodies cannot be hashed without buffering the whole stream.
 		if statusCode != 200 || fctx.Response.IsBodyStream() {
-			return err
+			return nil
 		}
 
 		body := fctx.Response.Body()
 		// If body is empty, no ETag is generated
 		if len(body) == 0 {
-			return err
+			return nil
 		}
 
 		// Calculate ETag
@@ -68,17 +78,64 @@ func ETag(config ...ETagConfig) gofi.MiddlewareFunc {
 		// the Writer() header view, after which view edits have no effect.
 		fctx.Response.Header.Set("ETag", etag)
 
-		// Check If-None-Match header
-		clientETag := c.HeaderVal("If-None-Match")
-
-		// To properly handle If-None-Match, it can be a comma separated list
-		if bytes.Contains(c.Request().Context().Request.Header.Peek("If-None-Match"), []byte(etag)) || clientETag == "*" {
+		if ifNoneMatchMatches(fctx.Request.Header.PeekAll("If-None-Match"), etag) {
 			// Serve 304 Not Modified
-			c.Request().Context().Response.ResetBody()
-			c.Request().Context().Response.SetStatusCode(304)
-			return nil
+			fctx.Response.ResetBody()
+			fctx.Response.SetStatusCode(304)
 		}
-
-		return err
+		return nil
 	}
+}
+
+// ifNoneMatchMatches reports whether any If-None-Match field value matches
+// etag under the weak comparison of RFC 9110 section 8.8.3.2. A field value
+// is either "*" or a comma-separated list of entity tags; a malformed list
+// stops matching at the first malformed element.
+func ifNoneMatchMatches(values [][]byte, etag string) bool {
+	opaque := strings.TrimPrefix(etag, "W/")
+	for _, v := range values {
+		if string(bytes.Trim(v, " \t")) == "*" {
+			return true
+		}
+		if entityTagListContains(v, opaque) {
+			return true
+		}
+	}
+	return false
+}
+
+// entityTagListContains scans a comma-separated list of entity tags, each
+// optionally prefixed with W/, for one whose quoted opaque tag equals opaque.
+func entityTagListContains(list []byte, opaque string) bool {
+	i := 0
+	for i < len(list) {
+		switch list[i] {
+		case ' ', '\t', ',':
+			i++
+			continue
+		}
+		if bytes.HasPrefix(list[i:], []byte("W/")) {
+			i += 2
+		}
+		if i >= len(list) || list[i] != '"' {
+			return false
+		}
+		end := bytes.IndexByte(list[i+1:], '"')
+		if end < 0 {
+			return false
+		}
+		tag := list[i : i+end+2]
+		if string(tag) == opaque {
+			return true
+		}
+		i += end + 2
+		// The tag must be followed by optional whitespace and a comma.
+		for i < len(list) && (list[i] == ' ' || list[i] == '\t') {
+			i++
+		}
+		if i < len(list) && list[i] != ',' {
+			return false
+		}
+	}
+	return false
 }

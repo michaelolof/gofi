@@ -149,6 +149,17 @@ type updateUserSchema struct {
 }
 ```
 
+A status without its own field uses `ClientError` (4xx) or `ServerError` (5xx) if the schema has
+one, then `Err`, then `Default`. A block with no fields, such as `NoContent struct{}`, is a response
+with no body: `c.Send(204, s.NoContent)` sends the status alone.
+
+A JSON request with no body is checked and bound like `{}`: it is a 400 when `Body` has a `required`
+or `present` field without a `default`, and is accepted otherwise, with defaults filled. A form or
+multipart body fills no defaults, so there an empty body is a 400 when `Body` has any `required` or
+`present` field. A required field inside an optional object is checked only when the object is sent.
+A pointer `Body` stays nil when no body is sent, so its defaults aren't filled either: an empty body is
+a 400 when it has any `required` or `present` field, and `{}` fills the defaults.
+
 For a detailed guide on defining schemas, supported fields, response types and validation, please refer to the [Schema Guide](docs/schema-info.md).
 
 ### Defining a Route Handler
@@ -470,6 +481,9 @@ When a request path differs from the registered pattern only by a trailing slash
 GET /users?page=2  with  /users/  registered  →  301 Location: /users/?page=2
 ```
 
+The `Location` is relative, the escaped path and the query, and the redirect happens only when the
+other path is a registered route. Otherwise the request is a 404.
+
 For a full reference — including what registration combinations panic at startup — see [docs/routing.md](docs/routing.md).
 
 ## Defining Route Options
@@ -552,6 +566,11 @@ err := gofi.ServeDocs(r, gofi.DocsOptions{
     },
 })
 ```
+
+Each view serves its page at `RoutePrefix` and its OpenAPI document as JSON at `DocsPath` under
+it, `/q/openapi` when `DocsPath` is empty: `/docs/swagger/q/openapi` above. On a router from
+`Route` or `Group`, both include the router's prefix, and so does the link in the page. `URLMatch`
+receives each route's pattern as registered, such as `/api/v1/users/:id`.
 
 Supported UI templates:
 - `SwaggerTemplate()`
@@ -683,7 +702,7 @@ When you have multiple documentation views configured via `gofi.DocsOptions.View
 The `gofi.Docs` type provides native filtering methods to extract slices:
 
 **Option 1: Extract by View Route Prefix (Recommended)**
-Extract the exact specification that `gofi.ServeDocs` would have served for a given view (automatically applies its `URLMatch` rules and component scoping).
+Extract the exact specification that `gofi.ServeDocs` would have served for a given view (automatically applies its `URLMatch` rules and component scoping). As in `ServeDocs`, `URLMatch` receives route patterns (`/admin/users/:id`); `Filter` and `FilterByURL` receive the document's paths (`/admin/users/{id}`).
 ```go
 opts := gofi.DocsOptions{
     Views: []gofi.DocsView{
@@ -775,6 +794,7 @@ Form and multipart fields read these types from text:
 | `time.Time`, `*time.Time`, `[]time.Time` | Text in the field's `pattern` layout (default RFC 3339). Anything else is a 400. |
 | `[]byte`, `[N]byte` and pointers to them | Base64, as in JSON. A `[N]byte` of the wrong length is a 400. |
 | Any other fixed-size array, such as `[2]int` or `[2]Item` | Not supported: a 400 when the value is sent. |
+| `float32`, `float64` and pointers to them | A finite number. `NaN`, `Inf` and `Infinity` are a 400, here and in a path, query, header or cookie. |
 
 `default` tags aren't applied in form and multipart bodies.
 
@@ -826,6 +846,9 @@ the same fields plus lower-level ones such as `ReadBufferSize`. A `Config` value
 `Listen` return an error. A router from `NewFasthttpServer` and its server are one: `r.Listen` starts
 that server, and `r.ShutdownWithContext` stops it however it started. With `Handler()` you run the
 server yourself, so these limits don't apply.
+
+`Listen` takes an address such as `:8080` or `127.0.0.1:8080`, or a bare port such as `8080`. An
+empty address means `:8080`. A server from `NewFasthttpServer` reads its address the same way.
 
 If the process runs out of open files, the server logs it and retries `Accept` with a backoff, as
 `net/http` does, instead of stopping for good.
@@ -920,6 +943,7 @@ Operational notes:
 - `SendStream` validates response headers and cookies before the stream body starts.
 - The stream writer is responsible for writing event frames and calling `Flush()`.
 - `SendStream` returns as soon as the stream is registered; the callback runs on its own goroutine after the handler returns. The context, path parameters and bound request data stay valid for the callback until it returns.
+- A callback that waits on something, such as a channel of events, should use `gofi.SendStreamWithOptions`, whose callback receives a `context.Context`. It is cancelled when writing to the client fails, the response body is replaced, the server shuts down or `StreamOptions.MaxDuration` passes. It keeps the values of `c.Context()`, such as an authenticated principal, but not its deadline: `ContextTimeout` does not cut a stream short.
 - Write and disconnect errors should be returned from the callback. Register `gofi.OnStreamError(c, fn)` before `SendStream` to receive them; otherwise they are logged.
 - Streamed responses bypass the `Cache` and `ETag` middleware and are rejected under `Timeout`.
 - For SSE, the response schema should normally declare `content-type: text/event-stream`.
@@ -1014,6 +1038,11 @@ defer cancel()
 _ = registry.DrainContext(drainCtx)
 _ = r.Shutdown()
 ```
+
+`MaxMessageBytes` has no default: zero means no limit, so set it on every public route. Browsers can
+open a WebSocket from any site; the default origin check compares `Origin` with the request's own
+`Host`. Behind a proxy that rewrites `Host`, set `Runtime.CheckOrigin: websocket.SameOrigin` with a
+`gofi.TrustPolicy`, so the check uses the host the proxy forwarded.
 
 Handshake validation is configured at the route layer with `websocket.HandshakePolicy{Mode: websocket.HandshakeAuto}` or `websocket.HandshakePolicy{Mode: websocket.HandshakeSelective, Selectors: ...}`.
 
@@ -1340,9 +1369,12 @@ or a zero `http.Cookie` sets no cookie. A cookie without a valid name, such as a
 
 ### Body parsers
 
-Incoming requests are decoded when you call the `gofi.ValidateAndBind[T](c gofi.Context) error` method and Outgoing responses are encoded when you call the `c.Send(code int, obj any) error` method.
+Incoming requests are decoded when you call `gofi.ValidateAndBind[T](c gofi.Context, parts ...gofi.RequestSchema) (*T, error)`, and outgoing responses are encoded when you call `c.Send(code int, obj any) error`.
 
-These methods rely on the ContentType defined in the Header of the Schema to determine which BodyParser to use. The Gofi library comes already with a built-in JSON BodyParser
+These methods rely on the ContentType defined in the Header of the Schema to determine which BodyParser to use. The Gofi library comes already with built-in JSON, form and multipart BodyParsers.
+
+A built-in parser reads at most its own `MaxRequestSize`. When that is zero, as in the parsers the
+router registers, it reads at most `Config.BodyLimit`, so raising `BodyLimit` raises both.
 
 You can implement the `BodyParser` interface to handle different content types (e.g., XML, YAML, MsgPack) and register it.
 

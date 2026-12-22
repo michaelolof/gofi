@@ -16,6 +16,10 @@ type Docs struct {
 	Paths   *docsPaths `json:"paths,omitempty"`
 	*DocsOptions
 	Components DocsComponent `json:"components"`
+
+	// patterns maps each path to the route pattern it documents, which is
+	// what a view's URLMatch receives.
+	patterns map[string]string
 }
 
 type docsPaths map[string]map[string]openapiOperationObject
@@ -38,9 +42,12 @@ type DocsOptions struct {
 
 func (d *DocsOptions) getMatchingDocs(m *serveMux, match func(url string) bool) Docs {
 	mpaths := make(docsPaths)
+	patterns := make(map[string]string)
 	for url, v := range m.paths {
 		if match(url) {
-			mpaths[openapiPath(url)] = v
+			p := openapiPath(url)
+			mpaths[p] = v
+			patterns[p] = url
 		}
 	}
 	return Docs{
@@ -48,6 +55,7 @@ func (d *DocsOptions) getMatchingDocs(m *serveMux, match func(url string) bool) 
 		Paths:       &mpaths,
 		DocsOptions: d,
 		Components:  d.components(DocsComponent{}),
+		patterns:    patterns,
 	}
 }
 
@@ -134,7 +142,8 @@ type DocsView struct {
 	Template DocsUiTemplate
 	// Match the URL path fo be served. This is useful for serving multiple docs on the same server. (E.g admin /admin/v1/, client /v1/)
 	URLMatch func(url string) bool
-	// The path to the generated OpenAPI specification in JSON.
+	// DocsPath is where the view serves its OpenAPI document as JSON, under
+	// RoutePrefix. Empty means /q/openapi.
 	DocsPath string
 	// The components to use for the documentation.
 	Components DocsComponent
@@ -239,7 +248,7 @@ func SwaggerTemplate() DocsUiTemplate {
 }
 
 func ScalarTemplate(config *ScalarConfig) DocsUiTemplate {
-	cs := fmt.Sprintf("%q", "{}")
+	cs := jsString("{}")
 	// Pinned with Subresource Integrity; a custom ScriptSrcLink is loaded
 	// without an integrity attribute.
 	srcLink := "https://cdn.jsdelivr.net/npm/@scalar/api-reference@1.76.0/dist/browser/standalone.js"
@@ -261,7 +270,8 @@ func ScalarTemplate(config *ScalarConfig) DocsUiTemplate {
 		if err != nil {
 			panic(err)
 		} else {
-			cs = fmt.Sprintf("%q", string(csb))
+			// A JavaScript string literal that can't close the script.
+			cs = jsString(string(csb))
 		}
 
 		if config.ScriptSrcLink != "" {
@@ -287,7 +297,7 @@ func ScalarTemplate(config *ScalarConfig) DocsUiTemplate {
 			<meta
 			name="viewport"
 			content="width=device-width, initial-scale=1" />
-			` + additionalStyle + `
+			` + literalFormat(additionalStyle) + `
 		</head>
 		<body>
 			<script
@@ -295,10 +305,10 @@ func ScalarTemplate(config *ScalarConfig) DocsUiTemplate {
 				data-url="%s">
 			</script>
 			<script>
-				document.getElementById('api-reference').dataset.configuration = ` + cs + `
+				document.getElementById('api-reference').dataset.configuration = ` + literalFormat(cs) + `
 			</script>
-			<script src="` + html.EscapeString(srcLink) + `"` + srcIntegrity + `></script>
-			` + additionalScript + `
+			<script src="` + literalFormat(html.EscapeString(srcLink)) + `"` + srcIntegrity + `></script>
+			` + literalFormat(additionalScript) + `
 		</body>
 		</html>`
 
@@ -411,6 +421,12 @@ func (u *uiTemplate) HTML(specPath string) []byte {
 	return []byte(fmt.Sprintf(u.html, escape(specPath)))
 }
 
+// literalFormat escapes s for a format string, so that a '%' in it, as in
+// the CSS width:100%, is written as itself.
+func literalFormat(s string) string {
+	return strings.ReplaceAll(s, "%", "%%")
+}
+
 // jsString encodes s as a JavaScript string literal that is safe inside a
 // <script> element: encoding/json escapes quotes, '<', '>' and '&'.
 func jsString(s string) string {
@@ -481,7 +497,8 @@ func (d Docs) FilterByURL(prefix string) Docs {
 
 // FilterByRoutePrefix returns a shallow copy of Docs dynamically tailored
 // to match the specific UI View configured for routePrefix in DocsOptions.Views.
-// It applies the view's custom URLMatch filter and custom Components.
+// It applies the view's custom URLMatch filter, which receives route
+// patterns such as /users/:id, and custom Components.
 func (d Docs) FilterByRoutePrefix(routePrefix string) Docs {
 	if d.DocsOptions == nil {
 		return d
@@ -491,7 +508,13 @@ func (d Docs) FilterByRoutePrefix(routePrefix string) Docs {
 		if view.RoutePrefix == routePrefix {
 			filtered := d
 			if view.URLMatch != nil {
-				filtered = d.Filter(view.URLMatch)
+				// URLMatch receives the route pattern, as it does in ServeDocs.
+				filtered = d.Filter(func(p string) bool {
+					if pattern, ok := d.patterns[p]; ok {
+						return view.URLMatch(pattern)
+					}
+					return view.URLMatch(p)
+				})
 			}
 			filtered.Components = d.DocsOptions.components(view.Components)
 			return filtered
@@ -510,7 +533,7 @@ type docsViewState struct {
 }
 
 func ServeDocs(r Router, opts DocsOptions) error {
-	const docsPath = "/q/openapi"
+	const defaultDocsPath = "/q/openapi"
 
 	m, ok := r.(*serveMux)
 	if !ok {
@@ -528,11 +551,19 @@ func ServeDocs(r Router, opts DocsOptions) error {
 
 		// Capture vopt for the closures
 		viewOpt := vopt
+		docsPath := viewOpt.DocsPath
+		if docsPath == "" {
+			docsPath = defaultDocsPath
+		}
+		specRoute := path.Join(viewOpt.RoutePrefix, docsPath)
+		// The page links the spec by its full path, the router's prefix
+		// included.
+		specURL := joinPath(m.prefix, specRoute)
 
 		state := &docsViewState{}
 
 		// Serve the OpenAPI spec JSON
-		m.Get(path.Join(viewOpt.RoutePrefix, docsPath), RouteOptions{
+		m.Get(specRoute, RouteOptions{
 			Handler: func(c Context) error {
 				state.specOnce.Do(func() {
 					var d Docs
@@ -551,7 +582,9 @@ func ServeDocs(r Router, opts DocsOptions) error {
 				ctx := c.(*context)
 				ctx.fctx.Response.Header.Set("Content-Type", "application/json")
 				ctx.fctx.Response.SetStatusCode(200)
-				ctx.fctx.Response.SetBodyRaw(state.specJSON)
+				// SetBody copies, so nothing that edits the response body
+				// reaches the cached document.
+				ctx.fctx.Response.SetBody(state.specJSON)
 				return nil
 			},
 		})
@@ -564,13 +597,13 @@ func ServeDocs(r Router, opts DocsOptions) error {
 					if tmplt == nil {
 						tmplt = SwaggerTemplate()
 					}
-					state.htmlBody = tmplt.HTML(path.Join(viewOpt.RoutePrefix, docsPath))
+					state.htmlBody = tmplt.HTML(specURL)
 				})
 
 				ctx := c.(*context)
 				ctx.fctx.Response.Header.Set("Content-Type", "text/html")
 				ctx.fctx.Response.SetStatusCode(200)
-				ctx.fctx.Response.SetBodyRaw(state.htmlBody)
+				ctx.fctx.Response.SetBody(state.htmlBody)
 				return nil
 			},
 		})

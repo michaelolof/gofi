@@ -1,6 +1,7 @@
 package gofi
 
 import (
+	"fmt"
 	"net/http"
 	"strings"
 	"testing"
@@ -88,6 +89,61 @@ func TestValidateAndBind_PartialDoesNotReuseFullCache(t *testing.T) {
 		Handler: &handler,
 	})
 	assert.NoError(t, err)
+}
+
+// Council CR-02: a body that is bound but not validated binds every field
+// sent, whatever rules the fields it leaves out carry.
+func TestValidateAndBind_PartialBindsWholeBody(t *testing.T) {
+	type testSchema struct {
+		Request struct {
+			Query struct {
+				Q string `json:"q"`
+			}
+			Body struct {
+				A     string `json:"a"`
+				B     string `json:"b"`
+				C     string `json:"c"`
+				Count *int   `json:"count" validate:"present"`
+				Zero  int    `json:"zero" validate:"required,allow_zero"`
+				Name  string `json:"name" validate:"required"`
+				D     string `json:"d"`
+			}
+		}
+	}
+
+	multipart := string(buildMultipartBody("b", [][]string{{"a", "1"}, {"b", "2"}, {"c", "3"}, {"d", "4"}}))
+	for _, c := range []struct{ ctype, body string }{
+		{"application/x-www-form-urlencoded", "a=1&b=2&c=3&d=4"},
+		{"multipart/form-data; boundary=b", multipart},
+		{"application/json", `{"a":"1","b":"2","c":"3","d":"4"}`},
+	} {
+		// Map order decides which field a parser reaches first, so a stray
+		// check would leave out a different set of fields on different runs.
+		for range 20 {
+			var got string
+			r := NewRouter()
+			r.Post("/x", RouteOptions{Schema: &testSchema{}, Handler: func(c Context) error {
+				s, err := ValidateAndBind[testSchema](c, Query)
+				if err != nil {
+					return err
+				}
+				b := s.Request.Body
+				got = b.A + b.B + b.C + b.D
+				return c.SendString(http.StatusOK, "ok")
+			}})
+			resp, err := r.Test(TestOptions{Method: http.MethodPost, Path: "/x?q=1",
+				Headers: map[string]string{"Content-Type": c.ctype}, Body: strings.NewReader(c.body)})
+			assert.NoError(t, err)
+			if !assert.Equal(t, "200 1234", fmt.Sprint(resp.Code(), " ", got), c.ctype) {
+				break
+			}
+		}
+	}
+
+	stripped := stripValidationRules(&RuleDef{required: true, present: true, needsBody: true, needsJSONBody: true,
+		orderedProps: []*RuleDef{{present: true}}, properties: map[string]*RuleDef{"p": {present: true}}})
+	assert.False(t, stripped.required || stripped.present || stripped.bodyRequired(true) || stripped.bodyRequired(false))
+	assert.False(t, stripped.orderedProps[0].present || stripped.properties["p"].present)
 }
 
 func TestValidate_InvalidSelector(t *testing.T) {

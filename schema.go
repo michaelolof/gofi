@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
+	"strings"
 
 	"github.com/michaelolof/gofi/cont"
 )
@@ -125,9 +126,10 @@ func newOpenapiParameter(in string, name string, required *bool, schema openapiS
 
 type openapiParameters []openapiParameter
 
+// findByNameIn finds a parameter by name, in any case, as header names are.
 func (o openapiParameters) findByNameIn(name string, in string) *openapiParameter {
 	for _, v := range o {
-		if v.Name == name && v.In == in {
+		if strings.EqualFold(v.Name, name) && v.In == in {
 			return &v
 		}
 	}
@@ -158,10 +160,11 @@ func newOpenapiHeaderObject(required *bool, value string, schema openapiSchema) 
 	}
 }
 
+// openapiResponseObject is an OpenAPI 3.0 Response Object, which has no
+// required field.
 type openapiResponseObject struct {
 	Description string                         `json:"description,omitempty"`
 	Headers     map[string]openapiHeaderObject `json:"headers,omitempty"`
-	Required    bool                           `json:"required,omitempty"`
 	Content     map[string]openapiMediaObject  `json:"content,omitempty"`
 }
 
@@ -173,7 +176,7 @@ type openapiOperationObject struct {
 	Parameters   openapiParameters                `json:"parameters,omitempty"`
 	RequestBody  *openapiRequestObject            `json:"requestBody,omitempty"`
 	Responses    map[string]openapiResponseObject `json:"responses,omitempty"`
-	ExternalDocs []ExternalDocs                   `json:"externalDocs,omitempty"`
+	ExternalDocs *ExternalDocs                    `json:"externalDocs,omitempty"`
 	Tags         []string                         `json:"tags,omitempty"`
 	Security     *[]SecurityRequirement           `json:"security,omitempty"`
 
@@ -245,6 +248,7 @@ func (o *openapiOperationObject) normalize(method string, path string) {
 				if v, ok := o.Responses[sinfo.Code]; ok {
 					v.Headers = headersMap
 					v.Description = sinfo.Description
+					o.Responses[sinfo.Code] = v
 				} else {
 					o.Responses[sinfo.Code] = openapiResponseObject{Headers: headersMap, Description: sinfo.Description}
 				}
@@ -260,19 +264,19 @@ func (o *openapiOperationObject) normalize(method string, path string) {
 				contentType := string(cont.ApplicationJson)
 				if v, ok := o.Responses[sinfo.Code]; ok {
 					v.Description = sinfo.Description
-					if c, ok := v.Headers["content-type"]; ok {
-						contentType = c.value
+					for name, c := range v.Headers {
+						if strings.EqualFold(name, "content-type") {
+							contentType = c.value
+						}
 					}
 					v.Content = map[string]openapiMediaObject{
 						contentType: {
 							Schema: schema,
 						},
 					}
-					v.Required = schema.ParentRequired
 					o.Responses[sinfo.Code] = v
 				} else {
 					o.Responses[sinfo.Code] = openapiResponseObject{
-						Required:    schema.ParentRequired,
 						Description: sinfo.Description,
 						Content: map[string]openapiMediaObject{
 							contentType: {
@@ -292,7 +296,6 @@ func (o *openapiOperationObject) normalize(method string, path string) {
 
 		response := o.Responses["101"]
 		response.Description = "Switching Protocols Response. The schema below documents the post-upgrade websocket protocol."
-		response.Required = o.websocketSchema.ParentRequired
 		response.Content = map[string]openapiMediaObject{
 			string(cont.ApplicationJson): {
 				Schema: o.websocketSchema,
@@ -305,13 +308,16 @@ func (o *openapiOperationObject) normalize(method string, path string) {
 
 type Info struct {
 	// Prevent path from being documented
-	Hidden       bool
-	OperationId  string
-	Summary      string
-	Deprecated   bool
-	Method       string
-	Url          string
-	Description  string
+	Hidden      bool
+	OperationId string
+	Summary     string
+	Deprecated  bool
+	Method      string
+	Url         string
+	Description string
+	// ExternalDocs links the operation to more documentation. An OpenAPI
+	// operation has one link, so more than one entry panics when the route
+	// is registered.
 	ExternalDocs []ExternalDocs
 	Tags         []string
 	// Security overrides DocsOptions.Security for this route. Leave it nil

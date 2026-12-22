@@ -70,3 +70,22 @@ func TestMiscRules(t *testing.T) {
 		})
 	}
 }
+
+// boolean fails a missing value without a panic.
+func TestIsBooleanNil(t *testing.T) {
+	for _, kind := range []reflect.Kind{reflect.Invalid, reflect.String} {
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					t.Errorf("kind %v panicked: %v", kind, r)
+				}
+			}()
+			if err := IsBoolean(ValidatorContext{Kind: kind})(nil); err == nil {
+				t.Errorf("kind %v: nil passed", kind)
+			}
+		}()
+	}
+	if err := IsBoolean(ValidatorContext{Kind: reflect.Invalid})(true); err != nil {
+		t.Errorf("boolean(true): %v", err)
+	}
+}

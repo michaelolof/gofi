@@ -7,6 +7,7 @@ import (
 	"log"
 	"net/http"
 	"strconv"
+	"strings"
 	"unicode/utf8"
 )
 
@@ -62,6 +63,7 @@ func defaultErrorHandler(err error, c Context) {
 	buf = append(buf, '}')
 
 	if ctx, ok := c.(*context); ok {
+		ctx.commitWriter()
 		ctx.fctx.Response.Header.SetContentType("application/json")
 	}
 	if err := c.SendBytes(code, buf); err != nil {
@@ -92,9 +94,29 @@ func publicError(err error) (int, string) {
 	}
 	var report *errReport
 	if errors.As(err, &report) && report.typ == RequestErr {
-		return http.StatusBadRequest, truncateMessage(err.Error())
+		return http.StatusBadRequest, truncateMessage(validationMessage(err, report))
 	}
 	return http.StatusInternalServerError, http.StatusText(http.StatusInternalServerError)
+}
+
+// validationMessage returns the client's text for a validation error: the
+// reports' own text, one per line when gofi joins them for several fields.
+// Text an application wrapped around them stays private.
+func validationMessage(err error, first *errReport) string {
+	joined, ok := err.(interface{ Unwrap() []error })
+	if !ok {
+		return first.Error()
+	}
+	parts := joined.Unwrap()
+	msgs := make([]string, 0, len(parts))
+	for _, e := range parts {
+		report, ok := e.(*errReport)
+		if !ok || report.typ != RequestErr {
+			return first.Error()
+		}
+		msgs = append(msgs, report.Error())
+	}
+	return strings.Join(msgs, "\n")
 }
 
 func truncateMessage(msg string) string {

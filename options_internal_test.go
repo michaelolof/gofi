@@ -5,6 +5,8 @@ import (
 	"crypto/tls"
 	"errors"
 	"net"
+	"net/http"
+	"strconv"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -94,4 +96,40 @@ func TestGF14_AcceptRetriesWhenOutOfFiles(t *testing.T) {
 	if flaky.fails.Load() >= 0 {
 		t.Fatalf("the listener wasn't retried: %d", flaky.fails.Load())
 	}
+}
+
+// Audit API-10: FasthttpServer.Listen reads its address as Router.Listen and
+// ListenTLS do, so a bare port means that port on every interface.
+func TestAuditServerListenAcceptsBarePort(t *testing.T) {
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := strconv.Itoa(ln.Addr().(*net.TCPAddr).Port)
+	_ = ln.Close()
+	s := NewFasthttpServer()
+	s.Router().Get("/x", RouteOptions{Handler: func(c Context) error { return c.SendString(200, "ok") }})
+	errs := make(chan error, 1)
+	go func() { errs <- s.Listen(port) }()
+	t.Cleanup(func() {
+		ctx, cancel := stdcontext.WithTimeout(stdcontext.Background(), 2*time.Second)
+		defer cancel()
+		_ = s.ShutdownWithContext(ctx)
+	})
+	for i := 0; i < 100; i++ {
+		select {
+		case err := <-errs:
+			t.Fatalf("Listen(%q): %v", port, err)
+		default:
+		}
+		if resp, err := http.Get("http://127.0.0.1:" + port + "/x"); err == nil {
+			resp.Body.Close()
+			if resp.StatusCode != 200 {
+				t.Fatalf("status %d", resp.StatusCode)
+			}
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatal("server never answered")
 }

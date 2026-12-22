@@ -51,7 +51,8 @@ var CORSConfigDefault = CORSConfig{
 }
 
 // CORS validates cfg and creates a CORS middleware. It rejects a wildcard
-// origin combined with credentials, origins that are not scheme://host[:port],
+// origin combined with credentials, origins that are not scheme://host[:port]
+// (including origins with user information, which browsers never send),
 // origin patterns, and a negative MaxAge. Requested headers are allowed only if listed in
 // AllowHeaders, and a preflight for a method not in AllowMethods receives no
 // allow headers.
@@ -83,7 +84,7 @@ func CORS(cfg CORSConfig) (gofi.MiddlewareFunc, error) {
 				return nil, fmt.Errorf("gofi/middleware: CORS origin %q: patterns are not supported, list each origin", o)
 			}
 			u, err := url.Parse(o)
-			if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
+			if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
 				return nil, fmt.Errorf("gofi/middleware: invalid CORS origin %q", o)
 			}
 		}
@@ -157,7 +158,8 @@ func newCORSHandler(cfg CORSConfig) gofi.MiddlewareFunc {
 			}
 		}
 
-		return c.SendString(204, "")
+		// No body, so no Content-Type.
+		return c.SendBytes(204, nil)
 	}
 }
 

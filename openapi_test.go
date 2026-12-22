@@ -588,3 +588,77 @@ func TestOpenAPIMultipartFileKeepsItsExample(t *testing.T) {
 	assert.Contains(t, string(raw), `"format":"binary"`)
 	assert.Contains(t, string(raw), `"example":"passport.jpg"`)
 }
+
+// Audit API-11: an operation's externalDocs is one object, as OpenAPI 3.0
+// defines it; more than one entry can't be documented and panics at
+// registration.
+func TestAuditOperationExternalDocs(t *testing.T) {
+	type S struct {
+		Ok struct {
+			Body struct {
+				N int `json:"n"`
+			}
+		}
+	}
+	docs := ExternalDocs{Url: "https://example.com/docs", Description: "More"}
+	compiled := NewRouter().(*serveMux).compileSchema(&S{}, Info{ExternalDocs: []ExternalDocs{docs}})
+	out, err := json.Marshal(compiled.specs)
+	require.NoError(t, err)
+	assert.Contains(t, string(out), `"externalDocs":{"url":"https://example.com/docs","description":"More"}`)
+
+	msg := func() (msg string) {
+		defer func() { msg = fmt.Sprint(recover()) }()
+		NewRouter().Get("/x", RouteOptions{Schema: &S{}, Info: Info{ExternalDocs: []ExternalDocs{docs, docs}}, Handler: func(c Context) error { return nil }})
+		return ""
+	}()
+	assert.Equal(t, "gofi: Info.ExternalDocs has 2 entries; an OpenAPI operation documents one", msg)
+}
+
+// Audit API-11: a docs view serves its spec at DocsPath, links it with the
+// router's prefix, never hands out its cached bytes, writes Scalar's config as
+// a JavaScript string, and FilterByRoutePrefix matches what ServeDocs serves.
+func TestAuditServeDocs(t *testing.T) {
+	type S struct {
+		Ok struct {
+			Body struct {
+				N int `json:"n"`
+			}
+		}
+	}
+	get := func(r Router, p string) *InjectResponse {
+		t.Helper()
+		resp, err := r.Test(TestOptions{Method: "GET", Path: p})
+		require.NoError(t, err)
+		return resp
+	}
+
+	r := NewRouter()
+	r.Get("/admin/users/:id", RouteOptions{Schema: &S{}})
+	r.Get("/admin/users", RouteOptions{Schema: &S{}})
+	r.Route("/api", func(sub Router) {
+		require.NoError(t, ServeDocs(sub, DocsOptions{Views: []DocsView{
+			{RoutePrefix: "/docs"},
+			{RoutePrefix: "/custom", DocsPath: "/spec.json"},
+			{RoutePrefix: "/scalar", Template: ScalarTemplate(&ScalarConfig{CustomCSS: "a{width:100%}</script><b>"})},
+		}}))
+	})
+
+	assert.Contains(t, get(r, "/api/docs").BodyString(), `"/api/docs/q/openapi"`)
+	assert.Equal(t, 200, get(r, "/api/docs/q/openapi").StatusCode)
+	assert.Contains(t, get(r, "/api/custom").BodyString(), `"/api/custom/spec.json"`)
+	assert.Equal(t, 200, get(r, "/api/custom/spec.json").StatusCode)
+
+	scalar := get(r, "/api/scalar").BodyString()
+	assert.NotContains(t, scalar, "%!")
+	assert.NotContains(t, scalar, "</script><b>")
+	assert.Contains(t, scalar, `width:100%`)
+
+	first := get(r, "/api/docs/q/openapi")
+	first.Body[0] = 'X'
+	assert.Equal(t, byte('{'), get(r, "/api/docs/q/openapi").Body[0], "the cached spec was handed out")
+
+	opts := DocsOptions{Views: []DocsView{{RoutePrefix: "/d", URLMatch: func(p string) bool { return strings.HasSuffix(p, "/:id") }}}}
+	filtered := OpenAPISpec(r, opts).FilterByRoutePrefix("/d")
+	assert.Len(t, *filtered.Paths, 1)
+	assert.Contains(t, *filtered.Paths, "/admin/users/{id}")
+}

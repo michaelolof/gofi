@@ -1,6 +1,7 @@
 package middleware
 
 import (
+	"context"
 	"errors"
 	"log"
 	"net/http"
@@ -42,8 +43,13 @@ var TimeoutConfigDefault = TimeoutConfig{
 // returns. Prefer ContextTimeout, which gives handlers a cooperative deadline
 // without a second goroutine. Streaming responses are rejected under Timeout.
 //
-// Headers set before Timeout, natively or through c.Writer(), and headers set
-// by downstream handlers are kept in the response.
+// Handlers see the request context's values, such as an authenticated
+// principal, through c.Context(), whose deadline is Timeout: it is done when
+// the request times out, so a handler that passes it on stops when its work is
+// no longer wanted. Headers set before Timeout, natively or through
+// c.Writer(), and headers set by downstream handlers are kept in the response;
+// one with an invalid name or value fails the request with a 500, as it does
+// without Timeout.
 func Timeout(cfg TimeoutConfig) (gofi.MiddlewareFunc, error) {
 	if cfg.Timeout <= 0 || cfg.MaxInFlight <= 0 {
 		return nil, errors.New("gofi/middleware: Timeout requires positive Timeout and MaxInFlight")
@@ -65,8 +71,12 @@ func newTimeout(cfg TimeoutConfig) gofi.MiddlewareFunc {
 		}
 
 		// Execute downstream handlers on a copied context so that if timeout fires,
-		// no goroutine continues operating on pooled request state.
+		// no goroutine continues operating on pooled request state. The copy
+		// carries the request context's values and ends with the timeout.
 		cc := c.Copy()
+		workCtx, cancelWork := context.WithTimeout(c.Context(), cfg.Timeout)
+		defer cancelWork()
+		_ = gofi.SetRequestContext(cc, workCtx)
 
 		type runResult struct {
 			err error
@@ -103,6 +113,9 @@ func newTimeout(cfg TimeoutConfig) gofi.MiddlewareFunc {
 			// Write the copy's Writer() headers into its response. WriteHeader
 			// with the current status flushes the header view.
 			cc.Writer().WriteHeader(copyCtx.Response.StatusCode())
+			if w, ok := cc.Writer().(interface{ RejectedHeader() bool }); ok && w.RejectedHeader() {
+				return errTimeoutRejectedHeader
+			}
 			upstream := saveNativeHeaders(&origCtx.Response.Header)
 			copyCtx.Response.CopyTo(&origCtx.Response)
 			restoreMissingHeaders(&origCtx.Response.Header, upstream)
@@ -114,6 +127,10 @@ func newTimeout(cfg TimeoutConfig) gofi.MiddlewareFunc {
 		}
 	}
 }
+
+// errTimeoutRejectedHeader fails a response whose Writer() headers held one
+// with an invalid name or value; the router answers it with a generic 500.
+var errTimeoutRejectedHeader = errors.New("gofi/middleware: a response header set under Timeout has an invalid name or value")
 
 type savedHeader struct {
 	key, value string

@@ -1,6 +1,7 @@
 package gofi
 
 import (
+	"bufio"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -1065,4 +1066,384 @@ func TestNilCookieObjectsWriteNothing(t *testing.T) {
 			t.Errorf("GET %s: got %d %s, want %d %s", path, resp.Code(), got, want.code, want.cookies)
 		}
 	}
+}
+
+// Audit API-01: ClientError and ServerError answer the 4xx and 5xx codes that
+// have no block of their own, ahead of Err, and a 4xx never uses Redirect.
+func TestAuditStatusRangeBlocks(t *testing.T) {
+	type Ranges struct {
+		Redirect struct {
+			Header struct {
+				Location string `json:"Location" validate:"required"`
+			}
+		}
+		ClientError struct {
+			Body struct {
+				Client string `json:"client" validate:"required"`
+			}
+		}
+		ServerError struct {
+			Body struct {
+				Server string `json:"server" validate:"required"`
+			}
+		}
+		Err struct {
+			Body struct {
+				Message string `json:"message" validate:"required"`
+			}
+		}
+	}
+	type RedirectAndErr struct {
+		Redirect struct {
+			Header struct {
+				Location string `json:"Location" validate:"required"`
+			}
+		}
+		Err struct {
+			Body struct {
+				Message string `json:"message" validate:"required"`
+			}
+		}
+	}
+	r := NewRouter()
+	r.Get("/ranges", DefineHandler(RouteOptions{Info: frInfo, Schema: &Ranges{}, Handler: func(c Context) error {
+		var s Ranges
+		s.ClientError.Body.Client = "c"
+		s.ServerError.Body.Server = "s"
+		if c.Query("code") == "404" {
+			return c.Send(404, s.ClientError)
+		}
+		return c.Send(503, s.ServerError)
+	}}))
+	r.Get("/err", DefineHandler(RouteOptions{Info: frInfo, Schema: &RedirectAndErr{}, Handler: func(c Context) error {
+		var s RedirectAndErr
+		s.Err.Body.Message = "gone"
+		return c.Send(404, s.Err)
+	}}))
+	for path, want := range map[string]string{
+		"/ranges?code=404": `404 {"client":"c"}`,
+		"/ranges?code=503": `503 {"server":"s"}`,
+		"/err":             `404 {"message":"gone"}`,
+	} {
+		p, q, _ := strings.Cut(path, "?")
+		opts := TestOptions{Method: "GET", Path: p}
+		if q != "" {
+			k, v, _ := strings.Cut(q, "=")
+			opts.Query = map[string]string{k: v}
+		}
+		resp, err := r.Test(opts)
+		require.NoError(t, err)
+		assert.Equal(t, want, fmt.Sprint(resp.Code(), " ", strings.TrimSpace(resp.BodyString())), path)
+	}
+}
+
+// Audit API-02: a status block with nothing in it (NoContent struct{}) is a
+// response of its own: Send and SendStream use its status, and the OpenAPI
+// document lists it.
+func TestAuditEmptyResponseBlocks(t *testing.T) {
+	type S struct {
+		Ok        struct{}
+		NoContent struct{}
+	}
+	r := NewRouter()
+	r.Delete("/x", DefineHandler(RouteOptions{Info: frInfo, Schema: &S{}, Handler: func(c Context) error {
+		var s S
+		return c.Send(204, s.NoContent)
+	}}))
+	r.Get("/x", DefineHandler(RouteOptions{Info: frInfo, Schema: &S{}, Handler: func(c Context) error {
+		var s S
+		return c.SendStream(200, s.Ok, func(w *bufio.Writer) error {
+			_, err := w.WriteString("streamed")
+			return err
+		})
+	}}))
+	resp, err := r.Test(TestOptions{Method: "DELETE", Path: "/x"})
+	require.NoError(t, err)
+	assert.Equal(t, 204, resp.Code())
+	resp, err = r.Test(TestOptions{Method: "GET", Path: "/x"})
+	require.NoError(t, err)
+	assert.Equal(t, "200 streamed", fmt.Sprint(resp.Code(), " ", resp.BodyString()))
+
+	compiled := NewRouter().(*serveMux).compileSchema(&S{}, Info{})
+	compiled.specs.normalize("DELETE", "/x")
+	assert.Equal(t, "No Content Response", compiled.specs.Responses["204"].Description)
+	assert.Equal(t, "OK Response", compiled.specs.Responses["200"].Description)
+}
+
+// Audit SEC-09: a response content type no body parser handles is the
+// server's mistake, a 500, not the client's.
+func TestAuditMissingResponseSerializerIsServerError(t *testing.T) {
+	type S struct {
+		Ok struct {
+			Header struct {
+				ContentType string `json:"content-type" default:"application/x-gofi-none"`
+			}
+			Body struct {
+				Name string `json:"name"`
+			}
+		}
+	}
+	r := NewRouter()
+	r.Get("/x", DefineHandler(RouteOptions{Info: frInfo, Schema: &S{}, Handler: func(c Context) error {
+		var s S
+		s.Ok.Body.Name = "x"
+		return c.Send(200, s.Ok)
+	}}))
+	resp, err := r.Test(TestOptions{Method: "GET", Path: "/x"})
+	require.NoError(t, err)
+	assert.Equal(t, 500, resp.Code(), resp.BodyString())
+}
+
+type auditRegion string
+
+// Audit API-09: response headers and cookies treat the zero value of every
+// primitive type as empty, so a default replaces it and a value already set by
+// middleware is kept; a nil pointer cookie takes its default or is checked for
+// presence; a nil or zero http.Cookie runs only the presence rules.
+func TestAuditResponseDefaultsAndCookies(t *testing.T) {
+	type Headers struct {
+		Ok struct {
+			Header struct {
+				Count  int64       `json:"X-Count" default:"5"`
+				Ratio  float32     `json:"X-Ratio" default:"0.5"`
+				Flag   bool        `json:"X-Flag" default:"true"`
+				Region auditRegion `json:"X-Region" default:"eu"`
+				Kept   uint8       `json:"X-Kept"`
+			}
+		}
+	}
+	type Cookies struct {
+		Ok struct {
+			Cookie struct {
+				Theme *string      `json:"theme" default:"dark"`
+				Lang  *string      `json:"lang" validate:"required"`
+				Mail  *http.Cookie `json:"mail" validate:"email"`
+				Tag   http.Cookie  `json:"tag" validate:"email"`
+			}
+		}
+	}
+	r := NewRouter()
+	r.Use(func(c Context) error {
+		c.(*context).fctx.Response.Header.Set("X-Kept", "7")
+		return c.Next()
+	})
+	r.Get("/headers", DefineHandler(RouteOptions{Info: frInfo, Schema: &Headers{}, Handler: func(c Context) error {
+		return c.Send(200, Headers{}.Ok)
+	}}))
+	r.Get("/cookies", DefineHandler(RouteOptions{Info: frInfo, Schema: &Cookies{}, Handler: func(c Context) error {
+		var s Cookies
+		lang := "en"
+		s.Ok.Cookie.Lang = &lang
+		return c.Send(200, s.Ok)
+	}}))
+	r.Get("/missing", DefineHandler(RouteOptions{Info: frInfo, Schema: &Cookies{}, Handler: func(c Context) error {
+		return c.Send(200, Cookies{}.Ok)
+	}}))
+
+	resp, err := r.Test(TestOptions{Method: "GET", Path: "/headers"})
+	require.NoError(t, err)
+	assert.Equal(t, 200, resp.Code(), resp.BodyString())
+	for name, want := range map[string]string{"X-Count": "5", "X-Ratio": "0.5", "X-Flag": "true", "X-Region": "eu", "X-Kept": "7"} {
+		assert.Equal(t, []string{want}, resp.HeaderMap.Values(name), name)
+	}
+
+	resp, err = r.Test(TestOptions{Method: "GET", Path: "/cookies"})
+	require.NoError(t, err)
+	assert.Equal(t, 200, resp.Code(), resp.BodyString())
+	assert.Equal(t, `["lang=en" "theme=dark"]`, fmt.Sprintf("%q", slices.Sorted(slices.Values(resp.HeaderMap.Values("Set-Cookie")))))
+
+	resp, err = r.Test(TestOptions{Method: "GET", Path: "/missing"})
+	require.NoError(t, err)
+	assert.Equal(t, 500, resp.Code(), "a nil required cookie")
+}
+
+// auditTagged has MarshalJSON on its pointer only.
+type auditTagged struct{ N int }
+
+func (p *auditTagged) MarshalJSON() ([]byte, error) { return []byte(fmt.Sprintf(`"n=%d"`, p.N)), nil }
+
+// auditCounted counts how often its rule runs.
+type auditCounted struct{ calls *int }
+
+func (auditCounted) Name() string { return "counted" }
+func (r auditCounted) Rule(ValidatorContext) func(val any) error {
+	return func(any) error {
+		*r.calls++
+		return nil
+	}
+}
+
+// Audit API-09: a MarshalJSON declared on the pointer is used for values of
+// the type wherever they sit, as encoding/json v2 does, not only when the
+// value happens to be addressable. An unnamed struct that embeds such a type
+// has the method too (council CR-05).
+func TestAuditJSONEncodePointerReceiverMarshaler(t *testing.T) {
+	type S struct {
+		Ok struct {
+			Body struct {
+				V auditTagged            `json:"v"`
+				P *auditTagged           `json:"p"`
+				L []auditTagged          `json:"l"`
+				M map[string]auditTagged `json:"m"`
+				A any                    `json:"a"`
+				E any                    `json:"e"`
+				U any                    `json:"u"`
+				T struct{ auditTagged }  `json:"t"`
+			}
+		}
+	}
+	for _, byPointer := range []bool{false, true} {
+		r := NewRouter()
+		r.Get("/x", DefineHandler(RouteOptions{Info: frInfo, Schema: &S{}, Handler: func(c Context) error {
+			var s S
+			b := &s.Ok.Body
+			b.V, b.P, b.L = auditTagged{1}, &auditTagged{2}, []auditTagged{{3}}
+			b.M, b.A = map[string]auditTagged{"k": {4}}, auditTagged{5}
+			b.E, b.U = struct{ auditTagged }{auditTagged{6}}, []struct{ auditTagged }{{auditTagged{7}}}
+			b.T = struct{ auditTagged }{auditTagged{8}}
+			if byPointer {
+				return c.Send(200, &s.Ok)
+			}
+			return c.Send(200, s.Ok)
+		}}))
+		resp, err := r.Test(TestOptions{Method: "GET", Path: "/x"})
+		require.NoError(t, err)
+		assert.Equal(t, `200 {"v":"n=1","p":"n=2","l":["n=3"],"m":{"k":"n=4"},"a":"n=5","e":"n=6","u":["n=7"],"t":"n=8"}`, fmt.Sprint(resp.Code(), " ", resp.BodyString()), "sent by pointer: %v", byPointer)
+	}
+}
+
+// Audit API-09: the rules on a pointer field run once, on the value it points to.
+func TestAuditJSONEncodeValidatesPointerOnce(t *testing.T) {
+	type S struct {
+		Ok struct {
+			Body struct {
+				P *int `json:"p" validate:"counted"`
+				A any  `json:"a" validate:"counted"`
+			}
+		}
+	}
+	var calls int
+	r := NewRouter()
+	r.RegisterValidator(auditCounted{&calls})
+	r.Get("/x", DefineHandler(RouteOptions{Info: frInfo, Schema: &S{}, Handler: func(c Context) error {
+		var s S
+		n := 1
+		s.Ok.Body.P, s.Ok.Body.A = &n, &n
+		return c.Send(200, s.Ok)
+	}}))
+	resp, err := r.Test(TestOptions{Method: "GET", Path: "/x"})
+	require.NoError(t, err)
+	assert.Equal(t, `200 {"p":1,"a":1}`, fmt.Sprint(resp.Code(), " ", resp.BodyString()))
+	assert.Equal(t, 2, calls, "one call for each field")
+}
+
+// Audit API-09: a value that nests too deeply, such as one that contains
+// itself, is a server error rather than a stack overflow.
+func TestAuditJSONEncodeDepthLimit(t *testing.T) {
+	type S struct {
+		Ok struct {
+			Body struct {
+				V any `json:"v"`
+			}
+		}
+	}
+	nested := func(levels int) any {
+		var v any = "leaf"
+		for range levels {
+			v = []any{v}
+		}
+		return v
+	}
+	cyclicMap := map[string]any{}
+	cyclicMap["self"] = cyclicMap
+	cyclicSlice := []any{nil}
+	cyclicSlice[0] = cyclicSlice
+	var selfPointer any
+	selfPointer = &selfPointer
+	for name, tc := range map[string]struct {
+		value any
+		code  int
+	}{
+		"300 levels":     {nested(300), 200},
+		"2000 levels":    {nested(2000), 500},
+		"cyclic map":     {cyclicMap, 500},
+		"cyclic slice":   {cyclicSlice, 500},
+		"self reference": {selfPointer, 500},
+	} {
+		r := NewRouter()
+		r.Get("/x", DefineHandler(RouteOptions{Info: frInfo, Schema: &S{}, Handler: func(c Context) error {
+			var s S
+			s.Ok.Body.V = tc.value
+			return c.Send(200, s.Ok)
+		}}))
+		resp, err := r.Test(TestOptions{Method: "GET", Path: "/x"})
+		require.NoError(t, err)
+		assert.Equal(t, tc.code, resp.Code(), name)
+	}
+}
+
+func TestAuditExpectationFailedSpellings(t *testing.T) {
+	type Current struct {
+		ExpectationFailed struct {
+			Body struct {
+				Reason string `json:"reason" validate:"required"`
+			}
+		}
+	}
+	type Legacy struct {
+		ExpectiationFailed struct {
+			Body struct {
+				Reason string `json:"reason" validate:"required"`
+			}
+		}
+	}
+	type Both struct {
+		ExpectationFailed struct {
+			Body struct {
+				Reason string `json:"reason" validate:"required"`
+			}
+		}
+		ExpectiationFailed struct {
+			Body struct {
+				Code int `json:"code"`
+			}
+		}
+	}
+	send := func(schema any, body any) *InjectResponse {
+		t.Helper()
+		r := NewRouter()
+		r.Get("/x", RouteOptions{Schema: schema, Handler: func(c Context) error {
+			return c.Send(417, body)
+		}})
+		resp, err := r.Test(TestOptions{Method: "GET", Path: "/x"})
+		require.NoError(t, err)
+		return resp
+	}
+
+	// Each spelling's block validates a 417 response: an empty reason fails
+	// its required rule.
+	var current Current
+	assert.Equal(t, 500, send(&Current{}, current.ExpectationFailed).Code(), "ExpectationFailed")
+	current.ExpectationFailed.Body.Reason = "no"
+	assert.Equal(t, 417, send(&Current{}, current.ExpectationFailed).Code(), "ExpectationFailed")
+
+	var legacy Legacy
+	assert.Equal(t, 500, send(&Legacy{}, legacy.ExpectiationFailed).Code(), "ExpectiationFailed")
+	legacy.ExpectiationFailed.Body.Reason = "no"
+	assert.Equal(t, 417, send(&Legacy{}, legacy.ExpectiationFailed).Code(), "ExpectiationFailed")
+
+	// When both are declared, a 417 resolves to ExpectationFailed.
+	var both Both
+	assert.Equal(t, 500, send(&Both{}, both.ExpectationFailed).Code(), "both")
+
+	for _, schema := range []any{&Current{}, &Legacy{}} {
+		r := NewRouter()
+		r.Get("/x", RouteOptions{Schema: schema})
+		spec := OpenAPISpec(r, DocsOptions{})
+		resp, ok := (*spec.Paths)["/x"]["get"].Responses["417"]
+		require.True(t, ok, "%T documents 417", schema)
+		assert.Equal(t, "Expectation Failed Error", resp.Description)
+	}
+	assert.Equal(t, "Switching Protocols Response", statuses["SwitchingProtocols"][0].Description)
+	assert.Equal(t, "Multiple Choices Response", statuses["MultipleChoices"][0].Description)
 }

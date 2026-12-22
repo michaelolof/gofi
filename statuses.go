@@ -26,7 +26,7 @@ var statuses = map[string][]statusInfo{
 	defaultFieldName:  {{Code: "default", Description: "Default Response"}},
 
 	"Continue":                      {{Code: "100", Description: "Continue Response"}},
-	"SwitchingProtocols":            {{Code: "101", Description: "Switching Protocols Respones"}},
+	"SwitchingProtocols":            {{Code: "101", Description: "Switching Protocols Response"}},
 	"Processing":                    {{Code: "102", Description: "Processing (Deprecated) Response", Deprecated: true}},
 	"EarlyHints":                    {{Code: "103", Description: "Early Hints Response"}},
 	"Ok":                            {{Code: "200", Description: "OK Response"}},
@@ -39,7 +39,7 @@ var statuses = map[string][]statusInfo{
 	"MultiStatus":                   {{Code: "207", Description: "Multi-Status Response"}},
 	"AlreadyReported":               {{Code: "208", Description: "Already Reported Response"}},
 	"IMUsed":                        {{Code: "226", Description: "IM Used Response"}},
-	"MultipleChoices":               {{Code: "300", Description: "Mulitiple Choices Response"}},
+	"MultipleChoices":               {{Code: "300", Description: "Multiple Choices Response"}},
 	"MovedPermanently":              {{Code: "301", Description: "Moved Permanently Response"}},
 	"Found":                         {{Code: "302", Description: "Resource Found Response"}},
 	"SeeOther":                      {{Code: "303", Description: "See Other Response"}},
@@ -63,7 +63,8 @@ var statuses = map[string][]statusInfo{
 	"URITooLong":                    {{Code: "414", Description: "URI Too Long Error"}},
 	"UnsupportedMediaType":          {{Code: "415", Description: "Unsupported Media Type Error"}},
 	"RangeNotSatisfiable":           {{Code: "416", Description: "Range Not Satisfiable Error"}},
-	"ExpectiationFailed":            {{Code: "417", Description: "Expectation Failed Error"}},
+	"ExpectationFailed":             {{Code: "417", Description: "Expectation Failed Error"}},
+	"ExpectiationFailed":            {{Code: "417", Description: "Expectation Failed Error"}}, // the original spelling of ExpectationFailed; still accepted
 	"ImTeaPot":                      {{Code: "418", Description: "I'm a teapot Error"}},
 	"MisdirectedRequest":            {{Code: "421", Description: "Misdirected Request Error"}},
 	"UnprocessableContent":          {{Code: "422", Description: "Unprocessable Content Error"}},
@@ -88,12 +89,21 @@ var statuses = map[string][]statusInfo{
 	"NetworkAuthenticationRequired": {{Code: "511", Description: "Network Authentication Required Error"}},
 }
 
+// statusAliases maps a legacy status field name to the name that replaced
+// it. A status code resolves to the current name first.
+var statusAliases = map[string]string{
+	"ExpectiationFailed": "ExpectationFailed",
+}
+
 var codeToStatuses = buildCodeToStatus()
 
 func buildCodeToStatus() map[int]statusFieldInfo {
 	rtn := make(map[int]statusFieldInfo)
 	for name, sinfos := range statuses {
 		if len(sinfos) != 1 {
+			continue
+		}
+		if _, legacy := statusAliases[name]; legacy {
 			continue
 		}
 
@@ -107,6 +117,14 @@ func buildCodeToStatus() map[int]statusFieldInfo {
 			Description: status.Description,
 		}
 	}
+	for legacy, current := range statusAliases {
+		for code, info := range rtn {
+			if info.Field == current {
+				info.Alias = legacy
+				rtn[code] = info
+			}
+		}
+	}
 
 	return rtn
 }
@@ -114,4 +132,6 @@ func buildCodeToStatus() map[int]statusFieldInfo {
 type statusFieldInfo struct {
 	Field       string
 	Description string
+	// Alias is the legacy field name for the same status, if any.
+	Alias string
 }

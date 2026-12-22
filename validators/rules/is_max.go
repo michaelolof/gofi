@@ -4,20 +4,21 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
-
-	"github.com/michaelolof/gofi/utils"
 )
 
 // IsMax checks that a given value must be below or equal to a specific limit
 func IsMax(c ValidatorContext) func(val any) error {
-	kind := c.Kind
 	limit := c.Options
 	var err error
 	var max float64
 	if len(limit) != 1 {
 		err = errors.New("validation rule 'IsMax' requires 1 limit argument")
 	} else {
-		max, err = utils.AnyValueToFloat(limit[0])
+		max, err = finiteLimit(limit[0])
+	}
+	if err != nil {
+		// A limit that is not a number fails every value.
+		return func(any) error { return err }
 	}
 
 	check := func(isValid bool) error {
@@ -28,29 +29,18 @@ func IsMax(c ValidatorContext) func(val any) error {
 		}
 	}
 
-	switch kind {
+	switch c.Kind {
 	case reflect.Invalid:
-		return func(val any) error {
-			if err != nil {
-				return err
-			}
-
-			kind = reflect.TypeOf(val).Kind()
-			if kind != reflect.Invalid {
-				tempC := c
-				tempC.Kind = kind
-				return IsMax(tempC)(val)
-			} else {
-				return errors.New("invalid value passed to IsMax function")
-			}
-		}
+		return byValueKind(c, IsMax, errors.New("invalid value passed to IsMax function"))
 	case reflect.Slice, reflect.Array, reflect.Map:
 		return func(val any) error {
-			if err != nil {
-				return err
+			if val == nil {
+				return errNoValue
 			}
-
 			v := reflect.ValueOf(val)
+			if !hasLen(v.Kind()) {
+				return fmt.Errorf("unsupported type %T when validating maximum value", val)
+			}
 			return check(float64(v.Len()) <= max)
 		}
 	default:

@@ -15,16 +15,7 @@ func IsIP(c ValidatorContext) func(val any) error {
 
 	switch kind {
 	case reflect.Invalid:
-		return func(val any) error {
-			kind = reflect.TypeOf(val).Kind()
-			if kind != reflect.Invalid {
-				tempC := c
-				tempC.Kind = kind
-				return IsIP(tempC)(val)
-			} else {
-				return invalidStr
-			}
-		}
+		return byValueKind(c, IsIP, invalidStr)
 	case reflect.String:
 		return func(val any) error {
 			v, ok := val.(string)
@@ -51,16 +42,7 @@ func IsIPv4(c ValidatorContext) func(val any) error {
 
 	switch kind {
 	case reflect.Invalid:
-		return func(val any) error {
-			kind = reflect.TypeOf(val).Kind()
-			if kind != reflect.Invalid {
-				tempC := c
-				tempC.Kind = kind
-				return IsIPv4(tempC)(val)
-			} else {
-				return invalidStr
-			}
-		}
+		return byValueKind(c, IsIPv4, invalidStr)
 	case reflect.String:
 		return func(val any) error {
 			v, ok := val.(string)
@@ -90,16 +72,7 @@ func IsIPv6(c ValidatorContext) func(val any) error {
 
 	switch kind {
 	case reflect.Invalid:
-		return func(val any) error {
-			kind = reflect.TypeOf(val).Kind()
-			if kind != reflect.Invalid {
-				tempC := c
-				tempC.Kind = kind
-				return IsIPv6(tempC)(val)
-			} else {
-				return invalidStr
-			}
-		}
+		return byValueKind(c, IsIPv6, invalidStr)
 	case reflect.String:
 		return func(val any) error {
 			v, ok := val.(string)
@@ -123,13 +96,9 @@ func IsIPv6(c ValidatorContext) func(val any) error {
 
 // Validates if a value is a resolvable ip4 address.
 func IsIP4AddrResolvable(c ValidatorContext) func(val any) error {
-	kind := c.Kind
+	syntax := IsIPv4(c)
 	return func(val any) error {
-		// reuse IsIPv4 logic
-		tempC := c
-		tempC.Kind = kind
-		err := IsIPv4(tempC)(val)
-		if err != nil {
+		if err := syntax(val); err != nil {
 			return err
 		}
 
@@ -138,19 +107,16 @@ func IsIP4AddrResolvable(c ValidatorContext) func(val any) error {
 			return errors.New("invalid ipv4 value")
 		}
 
-		_, err = net.ResolveIPAddr("ip4", v)
+		_, err := net.ResolveIPAddr("ip4", v)
 		return err
 	}
 }
 
 // Validates if a value is a resolvable ip6 address.
 func IsIP6AddrResolvable(c ValidatorContext) func(val any) error {
-	kind := c.Kind
+	syntax := IsIPv6(c)
 	return func(val any) error {
-		tempC := c
-		tempC.Kind = kind
-		err := IsIPv6(tempC)(val)
-		if err != nil {
+		if err := syntax(val); err != nil {
 			return err
 		}
 
@@ -159,19 +125,16 @@ func IsIP6AddrResolvable(c ValidatorContext) func(val any) error {
 			return errors.New("invalid ipv6 value")
 		}
 
-		_, err = net.ResolveIPAddr("ip6", v)
+		_, err := net.ResolveIPAddr("ip6", v)
 		return err
 	}
 }
 
 // Validates if a value is a resolvable ip address.
 func IsIPAddrResolvable(c ValidatorContext) func(val any) error {
-	kind := c.Kind
+	syntax := IsIP(c)
 	return func(val any) error {
-		tempC := c
-		tempC.Kind = kind
-		err := IsIP(tempC)(val)
-		if err != nil {
+		if err := syntax(val); err != nil {
 			return err
 		}
 
@@ -180,7 +143,7 @@ func IsIPAddrResolvable(c ValidatorContext) func(val any) error {
 			return errors.New("invalid ip value")
 		}
 
-		_, err = net.ResolveIPAddr("ip", v)
+		_, err := net.ResolveIPAddr("ip", v)
 		return err
 	}
 }
@@ -192,16 +155,7 @@ func IsIP4Addr(c ValidatorContext) func(val any) error {
 
 	switch kind {
 	case reflect.Invalid:
-		return func(val any) error {
-			kind = reflect.TypeOf(val).Kind()
-			if kind != reflect.Invalid {
-				tempC := c
-				tempC.Kind = kind
-				return IsIP4Addr(tempC)(val)
-			} else {
-				return invalidStr
-			}
-		}
+		return byValueKind(c, IsIP4Addr, invalidStr)
 	case reflect.String:
 		return func(val any) error {
 			v, ok := val.(string)
@@ -235,16 +189,7 @@ func IsIP6Addr(c ValidatorContext) func(val any) error {
 
 	switch kind {
 	case reflect.Invalid:
-		return func(val any) error {
-			kind = reflect.TypeOf(val).Kind()
-			if kind != reflect.Invalid {
-				tempC := c
-				tempC.Kind = kind
-				return IsIP6Addr(tempC)(val)
-			} else {
-				return invalidStr
-			}
-		}
+		return byValueKind(c, IsIP6Addr, invalidStr)
 	case reflect.String:
 		return func(val any) error {
 			v, ok := val.(string)

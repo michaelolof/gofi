@@ -5,6 +5,7 @@ import (
 	"os"
 	"path"
 	"strings"
+	"sync"
 
 	"github.com/michaelolof/gofi"
 	"github.com/valyala/fasthttp"
@@ -12,8 +13,9 @@ import (
 
 // StaticConfig defines the config for the Static middleware.
 type StaticConfig struct {
-	// Root is the root directory where static assets are located.
-	// Required.
+	// Root is the directory whose files are served. Set it to a directory
+	// that holds only public files.
+	// Optional. Default: "." (the working directory)
 	Root string
 
 	// Prefix to strip from the request URL before serving the file.
@@ -40,9 +42,12 @@ var StaticConfigDefault = StaticConfig{
 // Static creates a new middleware handler for serving static files.
 //
 // Paths with any segment beginning with "." (such as /.env or /.git/config)
-// are never served. Directory requests that have no index file fall through to
-// the next handler instead of answering with a redirect or 403. Configure Root
-// explicitly: without it the working directory is served.
+// are never served. Missing files, and directory requests that have no index
+// file, fall through to the next handler instead of answering with a 404,
+// redirect or 403. The next handler sees the response headers as they were
+// before Static ran: headers set by earlier middleware are kept, and nothing
+// the file server set, such as its text/plain Content-Type, is left behind.
+// Configure Root explicitly: without it the working directory is served.
 func Static(config ...StaticConfig) gofi.MiddlewareFunc {
 	// Set default config
 	cfg := StaticConfigDefault
@@ -129,26 +134,40 @@ func Static(config ...StaticConfig) gofi.MiddlewareFunc {
 			}
 		}
 
+		// The file server resets the whole response when it answers with an
+		// error, so keep the headers earlier middleware set for a fall-through.
+		saved := savedHeaderPool.Get().(*fasthttp.ResponseHeader)
+		fctx.Response.Header.CopyTo(saved)
+
 		// Delegate to fasthttp.FS handler
 		fsHandler(fctx)
 
 		// Missing files and directory outcomes (redirect to a trailing slash,
 		// or a forbidden directory index) fall through to the next handler so
 		// routes are not shadowed by files or directories.
+		fallThrough := false
 		switch fctx.Response.StatusCode() {
 		case fasthttp.StatusNotFound, fasthttp.StatusForbidden, fasthttp.StatusFound, fasthttp.StatusMovedPermanently:
+			fallThrough = true
 			if prefix != "" {
 				uri.SetPathBytes(originalPath)
 			}
 			fctx.Response.ResetBody()
-			fctx.Response.Header.Del("Location")
-			fctx.Response.SetStatusCode(fasthttp.StatusOK)
+			saved.CopyTo(&fctx.Response.Header)
+		}
+		saved.Reset()
+		savedHeaderPool.Put(saved)
+
+		if fallThrough {
 			return c.Next()
 		}
-
 		return nil
 	}
 }
+
+// savedHeaderPool holds the response headers Static restores when a request
+// falls through.
+var savedHeaderPool = sync.Pool{New: func() any { return new(fasthttp.ResponseHeader) }}
 
 // pathClean cleans the path, eliminating traversal anomalies.
 // Adapted from standard library path.Clean

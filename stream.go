@@ -4,16 +4,15 @@ import (
 	"bufio"
 	stdcontext "context"
 	"errors"
+	"io"
 	"log"
 	"reflect"
 	"time"
+
+	"github.com/valyala/fasthttp"
 )
 
 var errStreamPanicked = errors.New("gofi: stream producer panicked")
-
-// errNoStreamBody signals a schema with no body for the status code; the
-// stream is not started, matching SendStream's existing behaviour.
-var errNoStreamBody = errors.New("gofi: schema defines no stream body")
 
 // SetBodyStreamWriter registers sw as the response body producer and returns
 // without waiting for it. fasthttp runs sw on its own goroutine and streams
@@ -26,16 +25,39 @@ func (c *context) SetBodyStreamWriter(sw func(w *bufio.Writer) error) error {
 	if sw == nil {
 		return errors.New("gofi: nil stream writer")
 	}
+	c.setBodyStream(sw, nil)
+	return nil
+}
 
+// setBodyStream starts sw as the response body producer. fasthttp runs it at
+// once on its own goroutine, which holds a reference to c until sw returns,
+// so c stays out of the pool even if the stream is replaced. When fasthttp
+// lets go of the stream (it was read to the end, writing it to the client
+// failed, or the body was replaced), done is called.
+func (c *context) setBodyStream(sw func(w *bufio.Writer) error, done func()) {
 	onErr := c.streamErrHandler
 	c.refs.Add(1)
-	c.fctx.SetBodyStreamWriter(func(w *bufio.Writer) {
+	r := fasthttp.NewStreamReader(func(w *bufio.Writer) {
 		defer c.releaseRef()
 		if err := runStreamProducer(sw, w); err != nil {
 			reportStreamError(onErr, err)
 		}
 	})
-	return nil
+	if done != nil {
+		r = streamReader{ReadCloser: r, done: done}
+	}
+	c.fctx.Response.SetBodyStream(r, -1)
+}
+
+// streamReader reports when fasthttp closes a producer's stream.
+type streamReader struct {
+	io.ReadCloser
+	done func()
+}
+
+func (r streamReader) Close() error {
+	r.done()
+	return r.ReadCloser.Close()
 }
 
 // runStreamProducer runs sw, converting a panic into errStreamPanicked. The
@@ -78,18 +100,16 @@ func OnStreamError(c Context, fn func(err error)) error {
 
 func (c *context) SendStream(code int, obj any, sw func(w *bufio.Writer) error) error {
 	if err := c.prepareStream(code, obj); err != nil {
-		if errors.Is(err, errNoStreamBody) {
-			return nil
-		}
 		return err
 	}
 	return c.SetBodyStreamWriter(sw)
 }
 
 // prepareStream validates the schema for code and sets the response
-// headers, cookies, content type and status before a stream starts. It
-// returns errNoStreamBody when the schema defines no body for code.
+// headers, cookies, content type and status before a stream starts. A block
+// with nothing in it (Ok struct{}) sets only the status.
 func (c *context) prepareStream(code int, obj any) error {
+	c.commitWriter()
 	if c.rules() == nil {
 		return newErrReport(ResponseErr, schemaBody, "", "required", errors.New("schema not properly registered to route handler"))
 	}
@@ -100,7 +120,8 @@ func (c *context) prepareStream(code int, obj any) error {
 	}
 
 	if len(rules) == 0 {
-		return errNoStreamBody
+		c.fctx.Response.SetStatusCode(code)
+		return nil
 	}
 
 	if obj == nil {
@@ -149,8 +170,12 @@ type StreamOptions struct {
 var ErrStreamLimit = errors.New("gofi: stream byte limit reached")
 
 // Stream registers sw as the response body producer with bounded options.
-// sw receives a context that is cancelled when the server shuts down or
-// MaxDuration passes; producers should stop when it is done. As with
+// sw receives a context that is cancelled when the server shuts down,
+// MaxDuration passes, or the response no longer reads the stream: writing to
+// the client failed, or the body was replaced. Producers should stop when it
+// is done. It carries the values of c.Context(), such as an authenticated
+// principal, but not its deadline or cancellation, which end with the
+// handler: ContextTimeout does not cut a stream short. As with
 // SetBodyStreamWriter, Stream returns once the producer is registered.
 func Stream(c Context, opts StreamOptions, sw func(ctx stdcontext.Context, w *bufio.Writer) error) error {
 	if opts.MaxBytes < 0 || opts.MaxDuration < 0 {
@@ -166,23 +191,35 @@ func Stream(c Context, opts StreamOptions, sw func(ctx stdcontext.Context, w *bu
 	if opts.OnError != nil {
 		ctx.streamErrHandler = opts.OnError
 	}
-	parent := ctx.Context()
-	return ctx.SetBodyStreamWriter(func(w *bufio.Writer) error {
-		streamCtx, cancel := stdcontext.WithCancel(parent)
-		if opts.MaxDuration > 0 {
-			streamCtx, cancel = stdcontext.WithTimeout(parent, opts.MaxDuration)
-		}
+	streamCtx, cancel := stdcontext.WithCancel(streamContext{Context: ServerContext(c), values: ctx.Context()})
+	ctx.setBodyStream(func(w *bufio.Writer) error {
 		defer cancel()
+		sctx := streamCtx
+		if opts.MaxDuration > 0 {
+			var cancelTimeout stdcontext.CancelFunc
+			sctx, cancelTimeout = stdcontext.WithTimeout(streamCtx, opts.MaxDuration)
+			defer cancelTimeout()
+		}
 		if opts.MaxBytes == 0 {
-			return sw(streamCtx, w)
+			return sw(sctx, w)
 		}
 		limited := bufio.NewWriterSize(&streamLimitWriter{w: w, remaining: opts.MaxBytes}, w.Size())
-		if err := sw(streamCtx, limited); err != nil {
+		if err := sw(sctx, limited); err != nil {
 			return err
 		}
 		return limited.Flush()
-	})
+	}, cancel)
+	return nil
 }
+
+// streamContext takes its cancellation from the server's lifetime context
+// and its values from the request context.
+type streamContext struct {
+	stdcontext.Context
+	values stdcontext.Context
+}
+
+func (c streamContext) Value(key any) any { return c.values.Value(key) }
 
 // SendStreamWithOptions validates and sets schema headers for code, as
 // SendStream does, then starts sw with Stream.
@@ -192,9 +229,6 @@ func SendStreamWithOptions(c Context, code int, obj any, opts StreamOptions, sw 
 		return errors.New("unknown context object passed")
 	}
 	if err := ctx.prepareStream(code, obj); err != nil {
-		if errors.Is(err, errNoStreamBody) {
-			return nil
-		}
 		return err
 	}
 	return Stream(c, opts, sw)

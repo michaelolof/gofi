@@ -59,3 +59,27 @@ func TestTimeRules(t *testing.T) {
 		})
 	}
 }
+
+// datetime and timezone fail a missing or non-string value without a panic.
+func TestTimeRulesNonString(t *testing.T) {
+	for _, rule := range []func(ValidatorContext) func(any) error{IsDatetime, IsTimezone} {
+		for _, kind := range []reflect.Kind{reflect.String, reflect.Invalid, reflect.Int} {
+			validator := rule(ValidatorContext{Kind: kind})
+			for _, val := range []any{nil, 5} {
+				func() {
+					defer func() {
+						if r := recover(); r != nil {
+							t.Errorf("kind %v (%#v) panicked: %v", kind, val, r)
+						}
+					}()
+					if err := validator(val); err == nil {
+						t.Errorf("kind %v (%#v) passed", kind, val)
+					}
+				}()
+			}
+		}
+	}
+	if err := IsDatetime(ValidatorContext{Kind: reflect.Invalid})("2023-10-25T12:00:00Z"); err != nil {
+		t.Errorf("datetime on a value of unknown kind: %v", err)
+	}
+}

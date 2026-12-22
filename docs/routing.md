@@ -56,14 +56,19 @@ Given these registered routes:
 ```text
 GET /users/me
 GET /users/:id
-GET /users/*rest
+GET /users/:id/*rest
 ```
 
 | Request path | Matched route | Captured params |
 |---|---|---|
 | `/users/me` | `GET /users/me` | none |
 | `/users/alice` | `GET /users/:id` | `id=alice` |
-| `/users/alice/posts/1` | `GET /users/*rest` | `rest=/alice/posts/1` |
+| `/users/alice/posts/1` | `GET /users/:id/*rest` | `id=alice`, `rest=posts/1` |
+
+A catch-all's value is the rest of the path without its leading `/`. A
+catch-all can't share its position with any sibling: `/users/*rest` next to
+`/users/me` or `/users/:id` panics at registration (see
+[What panics](#what-panics-and-why)).
 
 ---
 
@@ -154,7 +159,8 @@ The following situations panic at **startup** (route registration time), never a
 |---|---|---|
 | Same static path registered twice | `a route is already registered for path '/foo' (attempted duplicate registration of '/foo')` | Two handlers on the same pattern is an unresolvable ambiguity. |
 | Two `:param` names at the same position | `path segment ':name' conflicts with existing wildcard ':id' in path '/users/:name'` | The tree cannot know which name to use at lookup time; the semantics would be undefined. |
-| Catch-all route followed by a static sibling under the same prefix | `new path '/files/index.html' conflicts with existing catch-all wildcard '/files/*rest'` | A catch-all by definition consumes the entire remainder of the path; a static sibling at the same level would never be reachable. |
+| Catch-all route and a static sibling under the same prefix, in either order | `new path '/files/index.html' conflicts with existing catch-all wildcard '/files/*rest'`, or `catch-all conflicts with existing handle for the path segment root in path '/files/*rest'` | A catch-all by definition consumes the entire remainder of the path; a static sibling at the same level would never be reachable. |
+| Catch-all route and a named parameter at the same position, in either order: `/users/:id` and `/users/*rest` | `path segment '*rest' conflicts with existing wildcard ':id' in path '/users/*rest'`, or `new path '/users/:id' conflicts with existing catch-all wildcard '/users/*rest'` | Both would claim the same segment. Put the catch-all one segment deeper, `/users/:id/*rest`. |
 | Catch-all not at end of path | `catch-all routes are only allowed at the end of the path in path '/a/*x/b'` | The catch-all would swallow the `/b` segment, making the pattern semantically incorrect. |
 | No `/` before a catch-all | `no / before catch-all in path '...'` | Catch-all must appear after a segment boundary. |
 | Wildcard without a name | `wildcards must be named with a non-empty name in path '...'` | `/users/:/posts` is not a valid route shape. |
@@ -163,7 +169,7 @@ The following situations panic at **startup** (route registration time), never a
 
 - Registering `/users/me` **and** `/users/:id` — this is explicitly supported (see [Static and parameter siblings](#static-and-parameter-siblings)).
 - Registering routes in different registration orders — the tree tolerates any order.
-- Registering a catch-all alongside a named parameter at a different depth — e.g. `/a/:id` and `/a/*rest` (the catch-all catches paths with additional segments).
+- Registering a catch-all below a named parameter — e.g. `/a/:id` and `/a/:id/*rest`: `/a/1` matches the first, `/a/1/x/y` the second with `rest=x/y`.
 
 ---
 

@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -700,6 +701,69 @@ func TestSecurityParserLimitsRejectOverflow(t *testing.T) {
 	}
 }
 
+// Audit API-03: the built-in parsers take Config.BodyLimit as their limit when
+// their own MaxRequestSize is zero, so one setting governs every body; a
+// parser's own non-zero MaxRequestSize still wins.
+func TestAuditParsersInheritBodyLimit(t *testing.T) {
+	route := func(r gofi.Router) gofi.Router {
+		r.Post("/n", gofi.RouteOptions{Schema: &nameSchema{}, Handler: func(c gofi.Context) error {
+			if _, err := gofi.ValidateAndBind[nameSchema](c); err != nil {
+				return err
+			}
+			return c.SendString(200, "ok")
+		}})
+		return r
+	}
+	post := func(r gofi.Router, contentType, body string) int {
+		resp, err := r.Test(gofi.TestOptions{Method: "POST", Path: "/n",
+			Headers: map[string]string{"Content-Type": contentType}, Body: strings.NewReader(body)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp.StatusCode
+	}
+	json := func(size int) string {
+		head := `{"name":"alice"}`
+		return head + strings.Repeat(" ", size-len(head))
+	}
+	form := func(size int) string {
+		head := "name=alice&pad="
+		return head + strings.Repeat("a", size-len(head))
+	}
+	multipartBody := func(size int) string {
+		head := "--b\r\nContent-Disposition: form-data; name=\"name\"\r\n\r\nalice\r\n--b\r\nContent-Disposition: form-data; name=\"pad\"\r\n\r\n"
+		tail := "\r\n--b--\r\n"
+		return head + strings.Repeat("a", size-len(head)-len(tail)) + tail
+	}
+	const mp = "multipart/form-data; boundary=b"
+
+	// The default limit is 4 MiB, above the 1 MiB the JSON parser used to take.
+	r := route(gofi.NewRouter())
+	if code := post(r, "application/json", json(2<<20)); code != 200 {
+		t.Errorf("2 MiB JSON under the default 4 MiB limit: got %d", code)
+	}
+
+	configured := gofi.NewRouter()
+	configured.Configure(gofi.Config{BodyLimit: 1 << 16})
+	route(configured)
+	for name, body := range map[string]func(int) string{"application/json": json, "application/x-www-form-urlencoded": form, mp: multipartBody} {
+		if code := post(configured, name, body(1<<16)); code != 200 {
+			t.Errorf("%s at Config.BodyLimit: got %d", name, code)
+		}
+		if code := post(configured, name, body(1<<16+1)); code != http.StatusRequestEntityTooLarge {
+			t.Errorf("%s one byte over Config.BodyLimit: want 413, got %d", name, code)
+		}
+	}
+
+	own := gofi.NewRouter()
+	own.Configure(gofi.Config{BodyLimit: 1 << 16})
+	own.RegisterBodyParser(&gofi.JSONBodyParser{MaxRequestSize: 1 << 17})
+	route(own)
+	if code := post(own, "application/json", json(1<<17)); code != 200 {
+		t.Errorf("JSON within the parser's own MaxRequestSize: got %d", code)
+	}
+}
+
 func TestSecurityMultipartLimitApplied(t *testing.T) {
 	r := gofi.NewRouter()
 	r.RegisterBodyParser(&gofi.MultipartBodyParser{MaxRequestSize: 64})
@@ -1188,6 +1252,193 @@ func TestSecurityHeaderModel(t *testing.T) {
 			t.Fatalf("ETag lost after the handler wrote through Writer(): %v", resp.HeaderMap)
 		}
 	})
+}
+
+// Audit SEC-07: a response header name must be an RFC 9110 token and a value
+// must hold no control byte other than tab, whether it is set through
+// Writer(), a schema header or a wrapped net/http middleware.
+func TestAuditHeaderNamesAndValues(t *testing.T) {
+	type schema struct {
+		Ok struct {
+			Header struct {
+				Note string `json:"X-Note"`
+			}
+		}
+	}
+	r := gofi.NewRouter()
+	set := func(name, value string) gofi.HandlerFunc {
+		return func(c gofi.Context) error {
+			c.Writer().Header().Set(name, value)
+			return c.SendString(200, "ok")
+		}
+	}
+	r.Get("/name-colon", gofi.RouteOptions{Handler: set("X-Foo: bar", "v")})
+	r.Get("/name-space", gofi.RouteOptions{Handler: set("X Foo", "v")})
+	r.Get("/name-ctl", gofi.RouteOptions{Handler: set("X-\x01", "v")})
+	r.Get("/value-ctl", gofi.RouteOptions{Handler: set("X-Foo", "a\x01b")})
+	r.Get("/value-del", gofi.RouteOptions{Handler: set("X-Foo", "a\x7fb")})
+	r.Get("/value-tab", gofi.RouteOptions{Handler: set("X-Foo", "a\tb")})
+	r.Get("/schema", gofi.RouteOptions{Schema: &schema{}, Handler: func(c gofi.Context) error {
+		var s schema
+		s.Ok.Header.Note = "a\x1bb"
+		return c.Send(200, s.Ok)
+	}})
+	for path, want := range map[string]int{
+		"/name-colon": 500, "/name-space": 500, "/name-ctl": 500,
+		"/value-ctl": 500, "/value-del": 500, "/value-tab": 200, "/schema": 500,
+	} {
+		resp, err := r.Test(gofi.TestOptions{Method: "GET", Path: path})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if resp.StatusCode != want {
+			t.Errorf("%s: want %d, got %d %v", path, want, resp.StatusCode, resp.HeaderMap)
+		}
+		if want == 500 && resp.HasHeader("X-Foo") {
+			t.Errorf("%s: rejected header was sent: %v", path, resp.HeaderMap)
+		}
+	}
+
+	wrapped := gofi.NewRouter()
+	wrapped.Use(gofi.WrapMiddleware(func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			req.Header["X-Bad Name"] = []string{"v"}
+			req.Header.Set("X-Ctl", "a\x01b")
+			req.Header.Set("X-Good", "ok")
+			next.ServeHTTP(w, req)
+		})
+	}))
+	wrapped.Get("/", gofi.RouteOptions{Handler: func(c gofi.Context) error {
+		return c.SendString(200, c.HeaderVal("X-Bad Name")+"|"+c.HeaderVal("X-Ctl")+"|"+c.HeaderVal("X-Good"))
+	}})
+	resp, _ := wrapped.Test(gofi.TestOptions{Method: "GET", Path: "/"})
+	if resp.BodyString() != "||ok" {
+		t.Errorf("request headers from a wrapped middleware: got %q", resp.BodyString())
+	}
+}
+
+// Audit API-09: a header Gofi writes while sending replaces one set earlier
+// through Writer(), and one set through Writer() after the handler replaces
+// what the handler sent, as later writes do in net/http.
+func TestAuditHeaderWritesKeepTheirOrder(t *testing.T) {
+	type schema struct {
+		Ok struct {
+			Header struct {
+				CacheControl string `json:"Cache-Control"`
+			}
+		}
+	}
+	run := func(mw gofi.MiddlewareFunc, h gofi.HandlerFunc) *gofi.InjectResponse {
+		r := gofi.NewRouter()
+		r.Use(mw)
+		r.Get("/", gofi.RouteOptions{Schema: &schema{}, Handler: h})
+		resp, err := r.Test(gofi.TestOptions{Method: "GET", Path: "/"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp
+	}
+	send := func(c gofi.Context) error {
+		var s schema
+		s.Ok.Header.CacheControl = "public, max-age=60"
+		return c.Send(200, s.Ok)
+	}
+
+	resp := run(func(c gofi.Context) error {
+		c.Writer().Header().Set("Cache-Control", "no-store")
+		return c.Next()
+	}, send)
+	if v := resp.HeaderMap.Values("Cache-Control"); len(v) != 1 || v[0] != "public, max-age=60" {
+		t.Errorf("default set before the handler: got %v", v)
+	}
+
+	resp = run(func(c gofi.Context) error {
+		h := c.Writer().Header()
+		h.Set("X-Before", "1")
+		err := c.Next()
+		c.Writer().Header().Set("Cache-Control", "private")
+		h.Set("X-After", "1")
+		return err
+	}, send)
+	if v := resp.HeaderMap.Values("Cache-Control"); len(v) != 1 || v[0] != "private" {
+		t.Errorf("header set after the handler: got %v", v)
+	}
+	if resp.Header("X-Before") != "1" || resp.Header("X-After") != "1" {
+		t.Errorf("headers set through a kept Header() map: %v", resp.HeaderMap)
+	}
+
+	// The default error handler's JSON content type replaces one set before.
+	resp = run(func(c gofi.Context) error {
+		c.Writer().Header().Set("Content-Type", "text/html")
+		return c.Next()
+	}, func(c gofi.Context) error { return gofi.NewHTTPError(409, "taken") })
+	if resp.Header("Content-Type") != "application/json" {
+		t.Errorf("error response content type: got %q", resp.Header("Content-Type"))
+	}
+}
+
+// Audit API-09: FormValue gives body values precedence over the query, as its
+// documentation and net/http's do, for urlencoded and multipart bodies.
+func TestAuditFormValuePrefersBody(t *testing.T) {
+	r := gofi.NewRouter()
+	r.Post("/", gofi.RouteOptions{Handler: func(c gofi.Context) error {
+		return c.SendString(200, c.Request().FormValue("role"))
+	}})
+	resp, _ := r.Test(gofi.TestOptions{Method: "POST", Path: "/", Query: map[string]string{"role": "admin"},
+		Headers: map[string]string{"Content-Type": "application/x-www-form-urlencoded"}, Body: strings.NewReader("role=user")})
+	if resp.BodyString() != "user" {
+		t.Errorf("urlencoded: got %q", resp.BodyString())
+	}
+	body := "--b\r\nContent-Disposition: form-data; name=\"role\"\r\n\r\nuser\r\n--b--\r\n"
+	resp, _ = r.Test(gofi.TestOptions{Method: "POST", Path: "/", Query: map[string]string{"role": "admin"},
+		Headers: map[string]string{"Content-Type": "multipart/form-data; boundary=b"}, Body: strings.NewReader(body)})
+	if resp.BodyString() != "user" {
+		t.Errorf("multipart: got %q", resp.BodyString())
+	}
+}
+
+// Audit SEC-09: the default error handler sends the validation message, not
+// the text an application wrapped around it; the messages gofi joins for
+// several fields all reach the client.
+func TestAuditPublicValidationMessage(t *testing.T) {
+	type headers struct {
+		Request struct {
+			Header struct {
+				A string `json:"x-a" validate:"required"`
+				B string `json:"x-b" validate:"required"`
+			}
+		}
+	}
+	r := gofi.NewRouter()
+	r.Post("/wrapped", gofi.RouteOptions{Schema: &nameSchema{}, Handler: func(c gofi.Context) error {
+		_, err := gofi.ValidateAndBind[nameSchema](c)
+		return fmt.Errorf("tenant 42 at db-primary.internal: %w", err)
+	}})
+	r.Get("/joined", gofi.RouteOptions{Schema: &headers{}, Handler: func(c gofi.Context) error {
+		_, err := gofi.ValidateAndBind[headers](c)
+		return err
+	}})
+	r.Get("/formatted", gofi.RouteOptions{Schema: &headers{}, Handler: func(c gofi.Context) error {
+		_, err := gofi.ValidateAndBind[headers](c)
+		var a, b error = err, err
+		if j, ok := err.(interface{ Unwrap() []error }); ok && len(j.Unwrap()) == 2 {
+			a, b = j.Unwrap()[0], j.Unwrap()[1]
+		}
+		return fmt.Errorf("tenant 42: %w; %w", a, b)
+	}})
+	resp, _ := r.Test(gofi.TestOptions{Method: "POST", Path: "/wrapped",
+		Headers: map[string]string{"Content-Type": "application/json"}, Body: strings.NewReader(`{}`)})
+	if resp.StatusCode != 400 || strings.Contains(resp.BodyString(), "tenant 42") || !strings.Contains(resp.BodyString(), "name") {
+		t.Errorf("wrapped validation error: got %d %q", resp.StatusCode, resp.BodyString())
+	}
+	resp, _ = r.Test(gofi.TestOptions{Method: "GET", Path: "/joined"})
+	if resp.StatusCode != 400 || !strings.Contains(resp.BodyString(), "x-a") || !strings.Contains(resp.BodyString(), "x-b") {
+		t.Errorf("joined validation errors: got %d %q", resp.StatusCode, resp.BodyString())
+	}
+	resp, _ = r.Test(gofi.TestOptions{Method: "GET", Path: "/formatted"})
+	if resp.StatusCode != 400 || strings.Contains(resp.BodyString(), "tenant 42") || !strings.Contains(resp.BodyString(), "x-b") {
+		t.Errorf("validation errors formatted together: got %d %q", resp.StatusCode, resp.BodyString())
+	}
 }
 
 // F-10: public errors are safe, valid JSON with the right content type.
@@ -2008,6 +2259,151 @@ func TestSecurityForwardedAndHosts(t *testing.T) {
 	}
 }
 
+// Audit SEC-06: hosts need a valid port (1 to 65535, written without leading
+// zeros, after a colon) and no control characters; Forwarded values may quote
+// commas and semicolons; and the scheme and host come from the nearest
+// trusted element that supplies them, such as the edge proxy's.
+func TestAuditTrustPolicyHostsAndForwarded(t *testing.T) {
+	policy, err := gofi.TrustPolicy(gofi.TrustOptions{
+		TrustedProxies: []string{"127.0.0.1", "10.0.0.0/8"},
+		UseForwarded:   true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := gofi.NewFasthttpServer()
+	s.Router().Use(policy)
+	s.Router().Get("/w", gofi.RouteOptions{Handler: func(c gofi.Context) error {
+		return c.SendString(200, gofi.ClientIP(c)+" "+gofi.Scheme(c)+" "+strconv.Quote(gofi.Host(c)))
+	}})
+	addr := startServer(t, s)
+	ask := func(host, headers string) string {
+		out := rawRequest(t, addr, "GET /w HTTP/1.1\r\nHost: "+host+"\r\nConnection: close\r\n"+headers+"\r\n")
+		if line := firstLine(out); line != "HTTP/1.1 200 OK" {
+			return line
+		}
+		return out[strings.Index(out, "\r\n\r\n")+4:]
+	}
+	const misdirected = "HTTP/1.1 421 Misdirected Request"
+	cases := []struct{ host, headers, want string }{
+		{"app.example:8080", "", `127.0.0.1 http "app.example:8080"`},
+		{"[::1]:8080", "", `127.0.0.1 http "[::1]:8080"`},
+		// fasthttp refuses this Host header itself; a proxy's host= reaches Gofi.
+		{"app.example", "Forwarded: for=203.0.113.9;host=\"[::1]80\"\r\n", misdirected},
+		{"app.example", "Forwarded: for=203.0.113.9;host=\"[::1]:8080\"\r\n", `203.0.113.9 http "[::1]:8080"`},
+		{"app.example:0", "", misdirected},
+		{"app.example:080", "", misdirected},
+		{"app.example:65536", "", misdirected},
+		{"app.example:99999", "", misdirected},
+		{"app.example", "Forwarded: for=203.0.113.9;host=\"api.example.com\t\"\r\n", misdirected},
+		{"app.example", "Forwarded: for=203.0.113.9;host=\" api.example.com \"\r\n", `203.0.113.9 http "api.example.com"`},
+		// Quoted commas and semicolons stay inside their value.
+		{"app.example", "Forwarded: for=\"203.0.113.9\";proto=https;ext=\"a,b;host=evil.example\", for=10.0.0.2\r\n", `203.0.113.9 https "app.example"`},
+		{"app.example", "Forwarded: for=203.0.113.9;host=\"a\\\"b.example\"\r\n", misdirected},
+		// The edge proxy's element supplies them when inner proxies don't.
+		{"app.example", "Forwarded: for=203.0.113.9;proto=https;host=api.example.com, for=10.0.0.2\r\n", `203.0.113.9 https "api.example.com"`},
+		// The nearest trusted element that supplies them wins.
+		{"app.example", "Forwarded: for=203.0.113.9;proto=https;host=api.example.com, for=10.0.0.2;proto=http;host=internal.example\r\n", `203.0.113.9 http "internal.example"`},
+		// Elements written by an untrusted hop are not read.
+		{"app.example", "Forwarded: for=10.0.0.3;proto=https;host=evil.example, for=203.0.113.9, for=10.0.0.2\r\n", `203.0.113.9 http "app.example"`},
+		{"app.example", "X-Forwarded-For: 203.0.113.9\r\nX-Forwarded-Proto: https\r\nX-Forwarded-Host: api.example.com\r\n", `127.0.0.1 http "app.example"`},
+	}
+	for _, tc := range cases {
+		if got := ask(tc.host, tc.headers); got != tc.want {
+			t.Errorf("Host %q, %q:\n got %s\nwant %s", tc.host, tc.headers, got, tc.want)
+		}
+	}
+}
+
+type auditStreamKey struct{}
+
+// Audit API-04: a Stream producer runs after the handler returns, so its
+// context keeps the request context's values but not its deadline: under
+// ContextTimeout, and under Router.Test, it is still live when it runs.
+func TestAuditStreamContextOutlivesHandler(t *testing.T) {
+	timeout, err := middleware.ContextTimeout(time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := gofi.NewFasthttpServer()
+	s.Router().Use(timeout, func(c gofi.Context) error {
+		if err := gofi.SetRequestContext(c, stdcontext.WithValue(c.Context(), auditStreamKey{}, "principal")); err != nil {
+			return err
+		}
+		return c.Next()
+	})
+	s.Router().Get("/s", gofi.RouteOptions{Handler: func(c gofi.Context) error {
+		return gofi.Stream(c, gofi.StreamOptions{}, func(ctx stdcontext.Context, w *bufio.Writer) error {
+			time.Sleep(20 * time.Millisecond) // the handler and ContextTimeout have returned
+			_, err := fmt.Fprintf(w, "err=%v value=%v", ctx.Err(), ctx.Value(auditStreamKey{}))
+			return err
+		})
+	}})
+	addr := startServer(t, s)
+	out := rawRequest(t, addr, "GET /s HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+	if !strings.Contains(out, "err=<nil> value=principal") {
+		t.Errorf("served stream: %q", out)
+	}
+	resp, err := s.Router().Test(gofi.TestOptions{Method: "GET", Path: "/s"})
+	if err != nil || resp.BodyString() != "err=<nil> value=principal" {
+		t.Errorf("Test stream: %q, %v", resp.BodyString(), err)
+	}
+}
+
+// Audit SEC-07, API-05: under Timeout the handler sees the request context's
+// values and a deadline that ends when the request times out, and a header
+// with an invalid name or value fails the response as it does without Timeout.
+func TestAuditTimeoutContextAndRejectedHeaders(t *testing.T) {
+	router := func(timeout time.Duration) gofi.Router {
+		r := gofi.NewRouter()
+		r.Use(func(c gofi.Context) error {
+			if err := gofi.SetRequestContext(c, stdcontext.WithValue(c.Context(), auditStreamKey{}, "principal")); err != nil {
+				return err
+			}
+			return c.Next()
+		})
+		r.Use(must(middleware.Timeout(middleware.TimeoutConfig{Timeout: timeout, MaxInFlight: 4})))
+		return r
+	}
+	r := router(5 * time.Second)
+	r.Get("/values", gofi.RouteOptions{Handler: func(c gofi.Context) error {
+		_, hasDeadline := c.Context().Deadline()
+		return c.SendString(200, fmt.Sprint("value=", c.Context().Value(auditStreamKey{}), " deadline=", hasDeadline))
+	}})
+	r.Get("/bad-header", gofi.RouteOptions{Handler: func(c gofi.Context) error {
+		c.Writer().Header().Set("X-Bad", "a\r\nb")
+		return c.SendString(200, "ok")
+	}})
+	slow := router(50 * time.Millisecond)
+	cancelled := make(chan error, 1)
+	slow.Get("/slow", gofi.RouteOptions{Handler: func(c gofi.Context) error {
+		select {
+		case <-c.Context().Done():
+			cancelled <- c.Context().Err()
+		case <-time.After(5 * time.Second):
+			cancelled <- errors.New("never cancelled")
+		}
+		return nil
+	}})
+
+	resp, err := r.Test(gofi.TestOptions{Method: "GET", Path: "/values"})
+	if err != nil || resp.BodyString() != "value=principal deadline=true" {
+		t.Errorf("values: %q, %v", resp.BodyString(), err)
+	}
+	resp, err = slow.Test(gofi.TestOptions{Method: "GET", Path: "/slow"})
+	if err != nil || resp.StatusCode != 503 {
+		t.Errorf("slow: %d, %v", resp.StatusCode, err)
+	}
+	// The timer and the deadline fall together: the context ends by either.
+	if err := <-cancelled; !errors.Is(err, stdcontext.DeadlineExceeded) && !errors.Is(err, stdcontext.Canceled) {
+		t.Errorf("handler context after the timeout: %v", err)
+	}
+	resp, err = r.Test(gofi.TestOptions{Method: "GET", Path: "/bad-header"})
+	if err != nil || resp.StatusCode != 500 || resp.BodyString() == "ok" {
+		t.Errorf("bad header: %d %q, %v", resp.StatusCode, resp.BodyString(), err)
+	}
+}
+
 // IP-19: one final event per request, with the final status.
 func TestSecurityRequestEvents(t *testing.T) {
 	r := gofi.NewRouter()
@@ -2340,7 +2736,7 @@ func TestGF15_LimitsThroughConfigure(t *testing.T) {
 
 	t.Run("negative values panic", func(t *testing.T) {
 		for _, cfg := range []gofi.Config{
-			{ReadTimeout: -1}, {WriteTimeout: -1}, {IdleTimeout: -1}, {MaxConnections: -1}, {MaxConnsPerIP: -1},
+			{BodyLimit: -1}, {ReadTimeout: -1}, {WriteTimeout: -1}, {IdleTimeout: -1}, {MaxConnections: -1}, {MaxConnsPerIP: -1},
 		} {
 			func() {
 				defer func() {

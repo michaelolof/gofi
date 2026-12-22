@@ -1,5 +1,7 @@
 package fluid
 
+import "maps"
+
 // RequestBodyObject represents an OpenAPI 3.0.3 Request Body Object.
 // See: https://spec.openapis.org/oas/v3.0.3#request-body-object
 type RequestBodyObject struct {
@@ -77,6 +79,8 @@ func (r RequestBodyObject) WithContent(content map[string]MediaTypeObject) Reque
 
 // WithJSONContent is a convenience that sets application/json content.
 func (r RequestBodyObject) WithJSONContent(schema SchemaObject) RequestBodyObject {
+	// A copy, so the value this one was made from keeps its content.
+	r.Content = maps.Clone(r.Content)
 	if r.Content == nil {
 		r.Content = make(map[string]MediaTypeObject)
 	}
@@ -86,6 +90,8 @@ func (r RequestBodyObject) WithJSONContent(schema SchemaObject) RequestBodyObjec
 
 // WithFormURLEncodedContent is a convenience that sets form-urlencoded content.
 func (r RequestBodyObject) WithFormURLEncodedContent(schema SchemaObject) RequestBodyObject {
+	// A copy, so the value this one was made from keeps its content.
+	r.Content = maps.Clone(r.Content)
 	if r.Content == nil {
 		r.Content = make(map[string]MediaTypeObject)
 	}
@@ -95,6 +101,8 @@ func (r RequestBodyObject) WithFormURLEncodedContent(schema SchemaObject) Reques
 
 // WithMultipartContent is a convenience that sets multipart/form-data content.
 func (r RequestBodyObject) WithMultipartContent(schema SchemaObject) RequestBodyObject {
+	// A copy, so the value this one was made from keeps its content.
+	r.Content = maps.Clone(r.Content)
 	if r.Content == nil {
 		r.Content = make(map[string]MediaTypeObject)
 	}

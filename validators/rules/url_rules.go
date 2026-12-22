@@ -14,17 +14,7 @@ func IsFileURL(c ValidatorContext) func(val any) error {
 	kind := c.Kind
 	switch kind {
 	case reflect.Invalid:
-		return func(val any) error {
-			kind = reflect.TypeOf(val).Kind()
-			if kind != reflect.Invalid {
-				// Re-wrap with correct kind, creating a temporary context
-				tempC := c
-				tempC.Kind = kind
-				return IsFileURL(tempC)(val)
-			} else {
-				return errValid
-			}
-		}
+		return byValueKind(c, IsFileURL, errValid)
 	case reflect.String:
 		return func(val any) error {
 			v, ok := val.(string)
@@ -55,16 +45,7 @@ func IsDataURI(c ValidatorContext) func(val any) error {
 
 	switch kind {
 	case reflect.Invalid:
-		return func(val any) error {
-			kind = reflect.TypeOf(val).Kind()
-			if kind != reflect.Invalid {
-				tempC := c
-				tempC.Kind = kind
-				return IsDataURI(tempC)(val)
-			} else {
-				return invalidStr
-			}
-		}
+		return byValueKind(c, IsDataURI, invalidStr)
 	case reflect.String:
 		return func(val any) error {
 			v, ok := val.(string)
@@ -99,16 +80,7 @@ func IsURI(c ValidatorContext) func(val any) error {
 
 	switch kind {
 	case reflect.Invalid:
-		return func(val any) error {
-			kind = reflect.TypeOf(val).Kind()
-			if kind != reflect.Invalid {
-				tempC := c
-				tempC.Kind = kind
-				return IsURI(tempC)(val)
-			} else {
-				return invalidStr
-			}
-		}
+		return byValueKind(c, IsURI, invalidStr)
 	case reflect.String:
 		return func(val any) error {
 			v, ok := val.(string)
@@ -145,16 +117,7 @@ func IsURL(c ValidatorContext) func(val any) error {
 
 	switch kind {
 	case reflect.Invalid:
-		return func(val any) error {
-			kind = reflect.TypeOf(val).Kind()
-			if kind != reflect.Invalid {
-				tempC := c
-				tempC.Kind = kind
-				return IsURL(tempC)(val)
-			} else {
-				return invalidStr
-			}
-		}
+		return byValueKind(c, IsURL, invalidStr)
 	case reflect.String:
 		return func(val any) error {
 			v, ok := val.(string)
@@ -196,19 +159,11 @@ func IsHttpURL(c ValidatorContext) func(val any) error {
 	kind := c.Kind
 	invalid := errors.New("invalid http(s) url")
 	invalidStr := errors.New("invalid http(s) url. value must be a string")
+	isURL := IsURL(c)
 
 	switch kind {
 	case reflect.Invalid:
-		return func(val any) error {
-			kind = reflect.TypeOf(val).Kind()
-			if kind != reflect.Invalid {
-				tempC := c
-				tempC.Kind = kind
-				return IsHttpURL(tempC)(val)
-			} else {
-				return invalidStr
-			}
-		}
+		return byValueKind(c, IsHttpURL, invalidStr)
 	case reflect.String:
 		return func(val any) error {
 			v, ok := val.(string)
@@ -216,7 +171,7 @@ func IsHttpURL(c ValidatorContext) func(val any) error {
 				return invalidStr
 			}
 
-			if err := IsURL(c)(val); err != nil {
+			if err := isURL(val); err != nil {
 				return err
 			}
 
@@ -240,12 +195,17 @@ func IsHttpURL(c ValidatorContext) func(val any) error {
 }
 
 func IsURLEncoded(c ValidatorContext) func(val any) error {
+	invalidStr := errors.New("invalid url encoded value. value must be a string")
+	invalid := errors.New("url encoding in the wrong format")
 	return func(val any) error {
-		if s := val.(string); URLEncodedRegex.MatchString(s) {
-			return nil
-		} else {
-			return errors.New("url encoding in the wrong format")
+		s, ok := val.(string)
+		if !ok {
+			return invalidStr
 		}
+		if URLEncodedRegex.MatchString(s) {
+			return nil
+		}
+		return invalid
 	}
 }
 

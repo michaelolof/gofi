@@ -3,6 +3,7 @@ package rules
 import (
 	"reflect"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 )
@@ -93,4 +94,15 @@ func TestIsRequired(t *testing.T) {
 			}
 		})
 	}
+}
+
+// required rejects the zero time.Time, which is how a time that was never set
+// arrives.
+func TestIsRequiredTime(t *testing.T) {
+	validator := IsRequired(ValidatorContext{Type: reflect.TypeOf(time.Time{}), Kind: reflect.Struct})
+	assert.Error(t, validator(time.Time{}))
+	assert.NoError(t, validator(time.Date(2024, 1, 2, 3, 4, 5, 0, time.UTC)))
+	// Other structs are still always present.
+	type point struct{ X, Y int }
+	assert.NoError(t, IsRequired(ValidatorContext{Type: reflect.TypeOf(point{}), Kind: reflect.Struct})(point{}))
 }

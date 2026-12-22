@@ -77,6 +77,9 @@ func IsEIN(c ValidatorContext) func(val any) error {
 
 // luhnCheck implements the Luhn algorithm for checksum validation
 func luhnCheck(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
 	sum := 0
 	isSecond := false
 
