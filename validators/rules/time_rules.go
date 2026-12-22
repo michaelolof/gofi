@@ -3,7 +3,6 @@ package rules
 import (
 	"errors"
 	"fmt"
-	"reflect"
 	"time"
 )
 
@@ -17,17 +16,12 @@ func IsDatetime(c ValidatorContext) func(val any) error {
 		}
 	}
 
+	invalidStr := errors.New("invalid datetime value. value must be a string")
 	return func(val any) error {
-		kind := c.Kind
-		if kind == reflect.Invalid {
-			kind = reflect.TypeOf(val).Kind()
+		v, ok := val.(string)
+		if !ok {
+			return invalidStr
 		}
-
-		if kind != reflect.String {
-			return errors.New("invalid datetime value. value must be a string")
-		}
-
-		v := val.(string)
 		if _, err := time.Parse(layout, v); err != nil {
 			return fmt.Errorf("value must match datetime layout '%s'", layout)
 		}
@@ -37,17 +31,12 @@ func IsDatetime(c ValidatorContext) func(val any) error {
 
 // IsTimezone validates if a string is a valid timezone location.
 func IsTimezone(c ValidatorContext) func(val any) error {
+	invalidStr := errors.New("invalid timezone value. value must be a string")
 	return func(val any) error {
-		kind := c.Kind
-		if kind == reflect.Invalid {
-			kind = reflect.TypeOf(val).Kind()
+		v, ok := val.(string)
+		if !ok {
+			return invalidStr
 		}
-
-		if kind != reflect.String {
-			return errors.New("invalid timezone value. value must be a string")
-		}
-
-		v := val.(string)
 		if v == "" {
 			return errors.New("timezone value cannot be empty")
 		}

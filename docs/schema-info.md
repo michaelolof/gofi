@@ -34,6 +34,8 @@ A `Path`, `Query` or `Header` field is a primitive type, `time.Time` or a type w
 
 In a JSON, form or multipart body, or a JSON response, a `[]byte` or `[N]byte` field with no spec is a base64 string, which is what OpenAPI documents. A `[N]byte` value of the wrong length is a 400.
 
+A `float32` or `float64` field read from text, in a path, query, header, cookie, form or multipart value or a JSON body that is only that number, takes a finite number. `NaN`, `Inf` and `Infinity` are a 400, because JSON can't carry them.
+
 Unexported fields aren't part of a schema, in any location. An embedded struct pointer works in a body. In a `Path`, `Query`, `Header` or `Cookie` block it panics when the route is registered; embed the struct by value. The [README](../README.md#how-go-types-map-to-json) lists how other Go types map to JSON, and which ones panic when the route is registered.
 
 ### Example
@@ -102,6 +104,7 @@ Ok struct {
 
 - **`Body`**: The payload to send (struct, string, etc.).
 - **`Header`**: Headers to set on the response.
+- A block with no fields, such as `NoContent struct{}`, is a response with no body. `c.Send(204, s.NoContent)` sends the status alone, and the OpenAPI document lists the status with its description.
 - **`Cookie`**: Cookies to set. Can be primitive values or `http.Cookie` structs. Anything else, or a `spec` tag, panics when the route is registered. A nil `*http.Cookie` or a zero `http.Cookie` sets no cookie. A cookie without a valid name, such as an `http.Cookie` whose `Name` is empty, is a 500.
 
 ### Supported Response Fields
@@ -153,7 +156,7 @@ You can use any of the following fields in your root schema struct to define a r
 - **`URITooLong`**: `414 URI Too Long`
 - **`UnsupportedMediaType`**: `415 Unsupported Media Type`
 - **`RangeNotSatisfiable`**: `416 Range Not Satisfiable`
-- **`ExpectiationFailed`**: `417 Expectation Failed`
+- **`ExpectationFailed`**: `417 Expectation Failed`. `ExpectiationFailed`, the original spelling, is still accepted; when a schema declares both, a 417 response uses `ExpectationFailed`.
 - **`ImTeaPot`**: `418 I'm a teapot`
 - **`MisdirectedRequest`**: `421 Misdirected Request`
 - **`UnprocessableContent`**: `422 Unprocessable Content`
@@ -198,5 +201,5 @@ Gofi supports standard validation tags (inspired by `go-playground/validator`).
     - `email`: Valid email format.
     - `uuid`, `uuid4`: Valid UUID.
     - `oneof=a b c`: Must match one of the values.
-- **`default`**: Sets a default value if the input is missing/empty. It works in the path, query, header, cookie and JSON, including on pointers and on `time.Time`, where it is text in the field's layout. It isn't applied in form and multipart bodies, and a slice default can only be `[]`. A default that doesn't parse panics when the route is registered.
+- **`default`**: Sets a default value if the input is missing/empty. It works in the path, query, header, cookie and JSON, including on pointers and on `time.Time`, where it is text in the field's layout, and an empty JSON body is filled as `{}` would be. It isn't applied in form and multipart bodies, so there it never satisfies `required` or `present`, and a slice default can only be `[]`. A default that doesn't parse, or a `NaN` or `Inf` default on a float, panics when the route is registered.
 - **`json`**: Maps the field to the input source key (query param name, header name, JSON field, etc.).

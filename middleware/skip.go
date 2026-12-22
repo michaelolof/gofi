@@ -14,8 +14,13 @@ type SkipConfig struct {
 	Handler gofi.MiddlewareFunc
 }
 
-// Skip creates a new middleware handler
+// Skip creates a new middleware handler. It panics if config.Handler is nil,
+// so the mistake fails where the middleware is registered rather than on the
+// first request.
 func Skip(config SkipConfig) gofi.MiddlewareFunc {
+	if config.Handler == nil {
+		panic("gofi/middleware: Skip requires a Handler")
+	}
 	return func(c gofi.Context) error {
 		// If SkipFilter evaluates to true, bypass the wrapped Handler
 		// and proceed to the next middleware/handler in the chain

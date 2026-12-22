@@ -3,7 +3,6 @@ package rules
 import (
 	"errors"
 	"fmt"
-	"reflect"
 )
 
 // Helper function to validate string with regex
@@ -12,34 +11,19 @@ func validateRegex(c ValidatorContext, regexName string, regexMatcher interface{
 	invalid := errors.New("invalid " + regexName + " value")
 
 	return func(val any) error {
-		kind := c.Kind
-		if kind == reflect.Invalid {
-			kind = reflect.TypeOf(val).Kind()
-		}
-
-		switch kind {
-		case reflect.String:
-			v, ok := val.(string)
-			if !ok {
-				return invalidStr
-			}
-			if regexMatcher.MatchString(v) {
-				return nil
-			}
-			return invalid
+		var s string
+		switch v := val.(type) {
+		case string:
+			s = v
+		case fmt.Stringer:
+			s = v.String()
 		default:
-			if stringer, ok := val.(fmt.Stringer); ok {
-				if regexMatcher.MatchString(stringer.String()) {
-					return nil
-				}
-				return invalid
-			} else {
-				if regexMatcher.MatchString(val.(string)) {
-					return nil
-				}
-				return invalid
-			}
+			return invalidStr
 		}
+		if regexMatcher.MatchString(s) {
+			return nil
+		}
+		return invalid
 	}
 }
 
@@ -284,13 +268,14 @@ func IsBTCAddress(c ValidatorContext) func(val any) error {
 }
 
 func IsBTCAddressBech32(c ValidatorContext) func(val any) error {
+	upper := validateRegex(c, "bitcoin bech32 address", BtcUpperAddressRegexBech32)
+	lower := validateRegex(c, "bitcoin bech32 address", BtcLowerAddressRegexBech32)
 	return func(val any) error {
 		// Try both upper and lower
-		errUpper := validateRegex(c, "bitcoin bech32 address", BtcUpperAddressRegexBech32)(val)
-		if errUpper == nil {
+		if upper(val) == nil {
 			return nil
 		}
-		return validateRegex(c, "bitcoin bech32 address", BtcLowerAddressRegexBech32)(val)
+		return lower(val)
 	}
 }
 

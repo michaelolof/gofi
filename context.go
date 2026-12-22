@@ -297,16 +297,24 @@ func (c *context) cancelContext() {
 }
 
 // finishWriter flushes adapter headers into the response. If a header was
-// rejected for containing CR, LF or NUL, the response fails with a generic 500
-// instead of being sent without it.
+// rejected for an invalid name or value, the response fails with a generic
+// 500 instead of being sent without it.
 func (c *context) finishWriter() {
 	if c.rw == nil {
 		return
 	}
 	c.rw.syncHeaders()
 	if c.rw.rejectedHeader {
-		log.Println("gofi: rejected a response header containing CR, LF or NUL")
+		log.Println("gofi: rejected a response header with an invalid name or value")
 		writeInternalServerError(c.fctx)
+	}
+}
+
+// commitWriter writes pending Writer() header edits into the response before
+// a send sets its own headers. See responseWriter.commit.
+func (c *context) commitWriter() {
+	if c.rw != nil {
+		c.rw.commit()
 	}
 }
 
@@ -316,6 +324,7 @@ func (c *context) GetSchemaRules(pattern, method string) any {
 }
 
 func (c *context) SendString(code int, s string) error {
+	c.commitWriter()
 	c.fctx.Response.Header.SetContentTypeBytes(contentTypePlain)
 	c.fctx.Response.SetStatusCode(code)
 	c.fctx.Response.SetBodyString(s)
@@ -323,6 +332,7 @@ func (c *context) SendString(code int, s string) error {
 }
 
 func (c *context) SendBytes(code int, b []byte) error {
+	c.commitWriter()
 	c.fctx.Response.SetStatusCode(code)
 	c.fctx.Response.SetBody(b)
 	return nil

@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -62,5 +63,49 @@ func TestFileRules(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// file and dir errors never echo the path or the operating system's error,
+// so a client cannot learn what exists on the server.
+func TestFileRulesErrorsDoNotLeak(t *testing.T) {
+	tempDir := t.TempDir()
+	tempFile := filepath.Join(tempDir, "secret.txt")
+	if err := os.WriteFile(tempFile, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	missing := filepath.Join(tempDir, "missing")
+	notDir := filepath.Join(tempFile, "child") // ENOTDIR
+
+	isFile := IsFile(ValidatorContext{Kind: reflect.String})
+	isDir := IsDir(ValidatorContext{Kind: reflect.String})
+	checks := []struct {
+		name string
+		err  error
+	}{
+		{"file on dir", isFile(tempDir)},
+		{"file on missing", isFile(missing)},
+		{"file under a file", isFile(notDir)},
+		{"dir on file", isDir(tempFile)},
+		{"dir on missing", isDir(missing)},
+		{"dir under a file", isDir(notDir)},
+	}
+	fileErr, dirErr := checks[0].err, checks[3].err
+	for i, c := range checks {
+		if c.err == nil {
+			t.Fatalf("%s: passed", c.name)
+		}
+		msg := c.err.Error()
+		if strings.Contains(msg, tempDir) || strings.Contains(msg, "secret") || strings.Contains(msg, "not a directory") || strings.Contains(msg, "no such file") {
+			t.Errorf("%s: error leaks detail: %q", c.name, msg)
+		}
+		// Every failure of a rule reads the same.
+		want := fileErr
+		if i >= 3 {
+			want = dirErr
+		}
+		if msg != want.Error() {
+			t.Errorf("%s: error %q differs from %q", c.name, msg, want)
+		}
 	}
 }

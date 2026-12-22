@@ -30,7 +30,7 @@ func (f *FormBodyParser) Match(contentType string) bool {
 func (f *FormBodyParser) ValidateAndDecodeRequest(r io.ReadCloser, opts RequestOptions) error {
 	bsMax := f.MaxRequestSize
 	if bsMax == 0 {
-		bsMax = 10485760 // 10MB
+		bsMax = requestBodyLimit(opts.Context, 10<<20)
 	}
 
 	// Read body and parse form values manually, rejecting bodies over the limit
@@ -216,8 +216,9 @@ func (f *FormBodyParser) bindValue(field reflect.Value, val any) error {
 // bindStruct binds the nested fields under path. Errors and validation mirror
 // the top level, reported against the full dotted field name.
 func (f *FormBodyParser) bindStruct(form map[string][]string, dest reflect.Value, rules *RuleDef, path string) error {
-	if dest.Kind() == reflect.Pointer {
-		dest = dest.Elem()
+	dest, err := formStructTarget(dest, path)
+	if err != nil {
+		return err
 	}
 	for key, rule := range rules.properties {
 		name := path + "." + key
@@ -361,9 +362,9 @@ func formBodyTarget(opts RequestOptions) reflect.Value {
 		if parent.Kind() != reflect.Struct {
 			return reflect.Value{}
 		}
-		body := parent.FieldByName(string(schemaBody))
-		if body.Kind() == reflect.Pointer {
-			body = body.Elem()
+		body, err := formStructTarget(parent.FieldByName(string(schemaBody)), string(schemaBody))
+		if err != nil {
+			return reflect.Value{}
 		}
 		return body
 	}
@@ -375,6 +376,22 @@ func formBodyTarget(opts RequestOptions) reflect.Value {
 		t = t.Elem()
 	}
 	return reflect.New(t).Elem()
+}
+
+// formStructTarget returns the struct that dest holds. A nil struct pointer is
+// allocated first, as a JSON body does: callers reach here only when there are
+// values to bind into it.
+func formStructTarget(dest reflect.Value, path string) (reflect.Value, error) {
+	if dest.Kind() != reflect.Pointer {
+		return dest, nil
+	}
+	if dest.IsNil() {
+		if !dest.CanSet() {
+			return reflect.Value{}, newErrReport(RequestErr, schemaBody, path, "binding", errors.New("cannot allocate a nil struct pointer"))
+		}
+		dest.Set(reflect.New(dest.Type().Elem()))
+	}
+	return dest.Elem(), nil
 }
 
 // formHasPrefix reports whether any key in form starts with prefix.

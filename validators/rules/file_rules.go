@@ -2,10 +2,22 @@ package rules
 
 import (
 	"errors"
-	"fmt"
 	"os"
 )
 
+// errNotFile and errNotDir are the only errors file and dir return for a
+// path that fails. They never echo the path or the operating system's error,
+// and a missing path reads the same as one of the wrong type or one that
+// cannot be read, so the result reveals nothing more about the filesystem
+// than pass or fail. The rules are still a filesystem probe: use them on
+// trusted input only.
+var (
+	errNotFile = errors.New("value must be the path of an existing file")
+	errNotDir  = errors.New("value must be the path of an existing directory")
+)
+
+// IsFile checks that the value is the path of an existing file that is not a
+// directory, on the machine running the check.
 func IsFile(c ValidatorContext) func(val any) error {
 	return func(val any) error {
 		path, ok := val.(string)
@@ -14,20 +26,15 @@ func IsFile(c ValidatorContext) func(val any) error {
 		}
 
 		info, err := os.Stat(path)
-		if err != nil {
-			if os.IsNotExist(err) {
-				return fmt.Errorf("file '%s' does not exist", path)
-			}
-			return err
-		}
-
-		if info.IsDir() {
-			return fmt.Errorf("path '%s' is a directory, not a file", path)
+		if err != nil || info.IsDir() {
+			return errNotFile
 		}
 		return nil
 	}
 }
 
+// IsDir checks that the value is the path of an existing directory, on the
+// machine running the check.
 func IsDir(c ValidatorContext) func(val any) error {
 	return func(val any) error {
 		path, ok := val.(string)
@@ -36,15 +43,8 @@ func IsDir(c ValidatorContext) func(val any) error {
 		}
 
 		info, err := os.Stat(path)
-		if err != nil {
-			if os.IsNotExist(err) {
-				return fmt.Errorf("directory '%s' does not exist", path)
-			}
-			return err
-		}
-
-		if !info.IsDir() {
-			return fmt.Errorf("path '%s' is a file, not a directory", path)
+		if err != nil || !info.IsDir() {
+			return errNotDir
 		}
 		return nil
 	}

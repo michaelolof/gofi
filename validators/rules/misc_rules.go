@@ -8,6 +8,9 @@ import (
 
 func IsBoolean(c ValidatorContext) func(val any) error {
 	return func(val any) error {
+		if val == nil {
+			return errors.New("value must be a boolean or a string representation of boolean")
+		}
 		kind := c.Kind
 		if kind == reflect.Invalid {
 			kind = reflect.TypeOf(val).Kind()
@@ -47,10 +50,8 @@ func IsJSON(c ValidatorContext) func(val any) error {
 	}
 }
 
-// IsDefault checks if the value is the default (zero) value for its type.
-// But wait, validator's `isdefault` usually checks if the value is the default value,
-// often used with `excluded_if` or similar.
-// If it implies "is zero value", then it passes if value IS zero value.
+// IsDefault checks that the value is the zero value for its type (or
+// missing). It never sets a value.
 func IsDefault(c ValidatorContext) func(val any) error {
 	return func(val any) error {
 		v := reflect.ValueOf(val)

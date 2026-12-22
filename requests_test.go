@@ -10,6 +10,7 @@ import (
 	"math/big"
 	"mime/multipart"
 	"net/http"
+	"net/url"
 	"reflect"
 	"strconv"
 	"strings"
@@ -6288,7 +6289,23 @@ func TestGF06_DefaultTagsApply(t *testing.T) {
 			}
 		}
 	}
-	for _, register := range []func(Router){frRegister[Bad], frRegister[BadPointer], frRegister[BadTime]} {
+	// JSON can't write NaN or ±Inf, so a float default must be finite
+	// (council CR-03).
+	type NaN struct {
+		Request struct {
+			Body struct {
+				F float64 `json:"f" default:"NaN"`
+			}
+		}
+	}
+	type Inf struct {
+		Request struct {
+			Query struct {
+				F *float32 `json:"f" default:"-Inf"`
+			}
+		}
+	}
+	for _, register := range []func(Router){frRegister[Bad], frRegister[BadPointer], frRegister[BadTime], frRegister[NaN], frRegister[Inf]} {
 		if msg := frPanics(func() { register(NewRouter()) }); !strings.Contains(msg, "invalid default") {
 			t.Fatalf("an invalid default registered: %q", msg)
 		}
@@ -6786,4 +6803,561 @@ func TestG31_NullArrayElements(t *testing.T) {
 	assert.Equal(t, "200 [x]", fmt.Sprint(code, " ", got))
 	code, _ = frBind[TopP](t, frJSON, `[null,"x"]`, func(*TopP) string { return "" })
 	assert.Equal(t, 400, code)
+}
+
+// Audit SEC-01: an empty body is judged as {} would be. It is rejected when a
+// property of Request.Body is required or present and has no default, for
+// every body parser, through both Validate and ValidateAndBind. Form and
+// multipart bodies fill no defaults, so there a default doesn't stand in for a
+// required property either (council CR-01).
+func TestAuditEmptyBodyHonoursRequiredProperties(t *testing.T) {
+	type Required struct {
+		Request struct {
+			Body struct {
+				Name string `json:"name" validate:"required"`
+				Note string `json:"note"`
+			}
+		}
+	}
+	type Present struct {
+		Request struct {
+			Body struct {
+				Count *int `json:"count" validate:"present"`
+			}
+		}
+	}
+	type Optional struct {
+		Request struct {
+			Body struct {
+				Note string `json:"note"`
+				Kind string `json:"kind" default:"basic"`
+				// A required field inside an optional object is checked only
+				// when the object is sent.
+				Inner *struct {
+					ID string `json:"id" validate:"required"`
+				} `json:"inner"`
+			}
+		}
+	}
+	type Defaulted struct {
+		Request struct {
+			Body struct {
+				Role string `json:"role" validate:"required" default:"user"`
+			}
+		}
+	}
+	const mp = "multipart/form-data; boundary=b"
+	for _, ctype := range []string{"", frJSON, frForm, mp} {
+		code, _ := frBind[Required](t, ctype, "", func(*Required) string { return "" })
+		assert.Equal(t, 400, code, "required property, content type %q", ctype)
+		code, _ = frBind[Present](t, ctype, "", func(*Present) string { return "" })
+		assert.Equal(t, 400, code, "present property, content type %q", ctype)
+	}
+
+	// JSON fills defaults: an empty body binds what {} binds.
+	for _, ctype := range []string{"", frJSON} {
+		for _, body := range []string{"", "{}"} {
+			code, got := frBind[Optional](t, ctype, body, func(s *Optional) string { return s.Request.Body.Kind })
+			assert.Equal(t, "200 basic", fmt.Sprint(code, " ", got), "optional properties, content type %q, body %q", ctype, body)
+			code, got = frBind[Defaulted](t, ctype, body, func(s *Defaulted) string { return s.Request.Body.Role })
+			assert.Equal(t, "200 user", fmt.Sprint(code, " ", got), "required property with a default, content type %q, body %q", ctype, body)
+		}
+	}
+
+	// Form and multipart fill no defaults: an empty body is judged as a body
+	// without the field.
+	for _, c := range []struct{ ctype, empty, other string }{
+		{frForm, "", "note=x"},
+		{mp, "", string(buildMultipartBody("b", [][]string{{"note", "x"}}))},
+	} {
+		for _, body := range []string{c.empty, c.other} {
+			code, got := frBind[Optional](t, c.ctype, body, func(s *Optional) string { return s.Request.Body.Kind })
+			assert.Equal(t, "200 ", fmt.Sprint(code, " ", got), "optional properties, content type %q, body %q", c.ctype, body)
+			code, _ = frBind[Defaulted](t, c.ctype, body, func(*Defaulted) string { return "" })
+			assert.Equal(t, 400, code, "required property with a default, content type %q, body %q", c.ctype, body)
+		}
+	}
+
+	// A pointer body stays nil when no body is sent, so its defaults aren't
+	// filled, and a required property with a default is missing (council
+	// CR-01, round 2). {} allocates the body and fills them.
+	type Pointer struct {
+		Request struct {
+			Body *struct {
+				Kind string `json:"kind" default:"basic"`
+			}
+		}
+	}
+	type PointerDefaulted struct {
+		Request struct {
+			Body *struct {
+				Role string `json:"role" validate:"required" default:"user"`
+			}
+		}
+	}
+	code, got := frBind[Pointer](t, frJSON, "", func(s *Pointer) string { return fmt.Sprint(s.Request.Body == nil) })
+	assert.Equal(t, "200 true", fmt.Sprint(code, " ", got))
+	code, got = frBind[Pointer](t, frJSON, "{}", func(s *Pointer) string { return s.Request.Body.Kind })
+	assert.Equal(t, "200 basic", fmt.Sprint(code, " ", got))
+	for _, ctype := range []string{"", frJSON, frForm, mp} {
+		code, _ = frBind[PointerDefaulted](t, ctype, "", func(*PointerDefaulted) string { return "" })
+		assert.Equal(t, 400, code, "pointer body, required property with a default, content type %q", ctype)
+	}
+	code, got = frBind[PointerDefaulted](t, frJSON, "{}", func(s *PointerDefaulted) string { return s.Request.Body.Role })
+	assert.Equal(t, "200 user", fmt.Sprint(code, " ", got))
+
+	// Binding the body without validating it fills the same defaults.
+	r := NewRouter()
+	var role string
+	r.Post("/b", DefineHandler(RouteOptions{Info: frInfo, Schema: &Defaulted{}, Handler: func(c Context) error {
+		s, err := ValidateAndBind[Defaulted](c, Query)
+		if err != nil {
+			return err
+		}
+		role = s.Request.Body.Role
+		return c.SendString(200, "ok")
+	}}))
+	resp, err := r.Test(TestOptions{Method: "POST", Path: "/b"})
+	require.NoError(t, err)
+	assert.Equal(t, "200 user", fmt.Sprint(resp.Code(), " ", role))
+
+	r = NewRouter()
+	r.Post("/v", DefineHandler(RouteOptions{Info: frInfo, Schema: &Required{}, Handler: func(c Context) error {
+		if err := Validate(c); err != nil {
+			return err
+		}
+		return c.SendString(200, "ok")
+	}}))
+	resp, err = r.Test(TestOptions{Method: "POST", Path: "/v"})
+	require.NoError(t, err)
+	assert.Equal(t, 400, resp.Code(), resp.BodyString())
+
+	// A parser called directly applies the same rule, and fills defaults.
+	var rules *RuleDef
+	compiled := NewRouter().(*serveMux).compileSchema(&Required{}, Info{})
+	rules = compiled.rules.getReqRules(schemaBody)
+	err = (&JSONBodyParser{}).ValidateAndDecodeRequest(io.NopCloser(strings.NewReader("")), RequestOptions{SchemaRules: rules})
+	assert.Error(t, err)
+
+	var direct Defaulted
+	compiled = NewRouter().(*serveMux).compileSchema(&Defaulted{}, Info{})
+	target := reflect.ValueOf(&direct.Request).Elem()
+	ctx := &context{serverOpts: defaultMuxOptions(), opts: newContextOptions("/d", "POST")}
+	err = (&JSONBodyParser{}).ValidateAndDecodeRequest(io.NopCloser(strings.NewReader("")), RequestOptions{
+		ShouldBind: true, Context: &parserContext{c: ctx}, SchemaPtr: &direct, Body: &target,
+		SchemaRules: compiled.rules.getReqRules(schemaBody),
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "user", direct.Request.Body.Role)
+}
+
+// Council CR-10: a float read from text, in any location, must be finite, as
+// one in a JSON object already must. NaN and ±Inf would pass required and
+// ne=0, compare false with everything, and fail when written back as JSON.
+func TestNonFiniteFloatsAreRejectedEverywhere(t *testing.T) {
+	type Params struct {
+		Request struct {
+			Path struct {
+				P float64 `json:"p"`
+			}
+			Query struct {
+				Q float64 `json:"q"`
+			}
+			Header struct {
+				H float32 `json:"x-h"`
+			}
+			Cookie struct {
+				C float64 `json:"c"`
+			}
+		}
+	}
+	type Fields struct {
+		Request struct {
+			Body struct {
+				F *float64 `json:"f" validate:"required"`
+			}
+		}
+	}
+	type Primitive struct {
+		Request struct {
+			Body float64 `validate:"required"`
+		}
+	}
+	send := func(p, q, h, c string) int {
+		r := NewRouter()
+		r.Get("/x/:p", DefineHandler(RouteOptions{Info: frInfo, Schema: &Params{}, Handler: func(c Context) error {
+			if _, err := ValidateAndBind[Params](c); err != nil {
+				return err
+			}
+			return c.SendString(200, "ok")
+		}}))
+		// Query values are sent as given, so a + must be escaped.
+		resp, err := r.Test(TestOptions{Method: "GET", Path: "/x/" + p, Query: map[string]string{"q": url.QueryEscape(q)},
+			Headers: map[string]string{"X-H": h}, Cookies: []http.Cookie{{Name: "c", Value: c}}})
+		require.NoError(t, err)
+		return resp.Code()
+	}
+	assert.Equal(t, 200, send("1.5", "2", "3", "-4.25"), "finite values")
+	for _, bad := range []string{"NaN", "Inf", "-Inf", "+Infinity"} {
+		assert.Equal(t, 400, send(bad, "2", "3", "4"), "path %s", bad)
+		assert.Equal(t, 400, send("1", bad, "3", "4"), "query %s", bad)
+		assert.Equal(t, 400, send("1", "2", bad, "4"), "header %s", bad)
+		assert.Equal(t, 400, send("1", "2", "3", bad), "cookie %s", bad)
+
+		code, _ := frBind[Fields](t, frForm, "f="+url.QueryEscape(bad), func(*Fields) string { return "" })
+		assert.Equal(t, 400, code, "form %s", bad)
+		code, _ = frBind[Fields](t, "multipart/form-data; boundary=b", string(buildMultipartBody("b", [][]string{{"f", bad}})), func(*Fields) string { return "" })
+		assert.Equal(t, 400, code, "multipart %s", bad)
+		code, _ = frBind[Primitive](t, frJSON, bad, func(*Primitive) string { return "" })
+		assert.Equal(t, 400, code, "primitive JSON body %s", bad)
+	}
+	code, got := frBind[Fields](t, frForm, "f=2.5", func(s *Fields) string { return fmt.Sprint(*s.Request.Body.F) })
+	assert.Equal(t, "200 2.5", fmt.Sprint(code, " ", got))
+	code, got = frBind[Primitive](t, frJSON, "2.5", func(s *Primitive) string { return fmt.Sprint(s.Request.Body) })
+	assert.Equal(t, "200 2.5", fmt.Sprint(code, " ", got))
+}
+
+type auditFileRule struct{}
+
+func (auditFileRule) Name() string { return "small_file" }
+func (auditFileRule) Rule(ValidatorContext) func(val any) error {
+	return func(val any) error {
+		f, ok := val.(multipart.FileHeader)
+		if !ok {
+			return fmt.Errorf("not a file: %T", val)
+		}
+		if f.Size > 4 {
+			return errors.New("file is too large")
+		}
+		return nil
+	}
+}
+
+// Audit SEC-02: a file part never stands in for a text field, and file fields
+// run their rules: list rules on file lists and custom rules on single files.
+func TestAuditMultipartFilesAreValidated(t *testing.T) {
+	type S struct {
+		Request struct {
+			Body struct {
+				Email  string                  `json:"email" validate:"required,email"`
+				Docs   []*multipart.FileHeader `json:"docs" validate:"max=1"`
+				Avatar *multipart.FileHeader   `json:"avatar" validate:"small_file"`
+			}
+		}
+	}
+	post := func(parts [][]string) (int, string) {
+		var got string
+		r := NewRouter()
+		r.RegisterValidator(auditFileRule{})
+		r.Post("/x", DefineHandler(RouteOptions{Info: frInfo, Schema: new(S), Handler: func(c Context) error {
+			s, err := ValidateAndBind[S](c)
+			if err != nil {
+				return err
+			}
+			got = fmt.Sprint(s.Request.Body.Email, " ", len(s.Request.Body.Docs), " ", s.Request.Body.Avatar != nil)
+			return c.SendString(200, "ok")
+		}}))
+		resp, err := r.Test(TestOptions{Method: "POST", Path: "/x",
+			Headers: map[string]string{"Content-Type": "multipart/form-data; boundary=b"},
+			Body:    bytes.NewReader(buildMultipartBody("b", parts))})
+		require.NoError(t, err)
+		return resp.Code(), got
+	}
+
+	code, got := post([][]string{{"email", "a@b.co"}, {"docs", "d.txt", "doc"}, {"avatar", "a.png", "img"}})
+	assert.Equal(t, "200 a@b.co 1 true", fmt.Sprint(code, " ", got))
+
+	// A text value and a file under the same text field: the file is refused,
+	// so it cannot stand in for the text value's validation.
+	code, _ = post([][]string{{"email", "not-an-email"}, {"email", "e.txt", "x"}})
+	assert.Equal(t, 400, code, "text and file under a text field")
+	code, _ = post([][]string{{"email", "a@b.co"}, {"email", "e.txt", "x"}})
+	assert.Equal(t, 400, code, "file under a text field")
+
+	code, _ = post([][]string{{"email", "a@b.co"}, {"docs", "1.txt", "a"}, {"docs", "2.txt", "b"}})
+	assert.Equal(t, 400, code, "max=1 on a file list")
+	code, _ = post([][]string{{"email", "a@b.co"}, {"avatar", "a.png", "too large"}})
+	assert.Equal(t, 400, code, "custom rule on a single file")
+}
+
+// Audit SEC-03: form and multipart bodies bind into nested struct pointers and
+// lists of struct pointers, and an empty value is the empty string, so rules
+// see "" rather than nil.
+func TestAuditFormNestedPointersAndEmptyValues(t *testing.T) {
+	type Addr struct {
+		Street string `json:"street" validate:"required"`
+	}
+	type Item struct {
+		Name string `json:"name"`
+	}
+	type S struct {
+		Request struct {
+			Body struct {
+				Addr  *Addr   `json:"addr"`
+				Items []*Item `json:"items"`
+			}
+		}
+	}
+	read := func(s *S) string {
+		names := make([]string, 0, len(s.Request.Body.Items))
+		for _, it := range s.Request.Body.Items {
+			names = append(names, it.Name)
+		}
+		street := "<nil>"
+		if s.Request.Body.Addr != nil {
+			street = s.Request.Body.Addr.Street
+		}
+		return street + " " + strings.Join(names, ",")
+	}
+	code, got := frBind[S](t, frForm, "addr.street=main&items.0.name=a&items.1.name=b", read)
+	assert.Equal(t, "200 main a,b", fmt.Sprint(code, " ", got))
+	code, _ = frBind[S](t, frForm, "addr.other=1", read)
+	assert.Equal(t, 400, code, "required field of a sent nested pointer")
+	body := string(buildMultipartBody("b", [][]string{{"addr.street", "main"}, {"items.0.name", "a"}}))
+	code, got = frBind[S](t, "multipart/form-data; boundary=b", body, read)
+	assert.Equal(t, "200 main a", fmt.Sprint(code, " ", got))
+
+	// A pointer body binds and validates too.
+	type P struct {
+		Request struct {
+			Body *struct {
+				Name string `json:"name" validate:"required"`
+			}
+		}
+	}
+	code, got = frBind[P](t, frForm, "name=ann", func(s *P) string { return s.Request.Body.Name })
+	assert.Equal(t, "200 ann", fmt.Sprint(code, " ", got))
+	code, _ = frBind[P](t, frForm, "other=1", func(*P) string { return "" })
+	assert.Equal(t, 400, code, "required field of a pointer form body")
+
+	type E struct {
+		Request struct {
+			Body struct {
+				Code string `json:"code" validate:"len=3"`
+				Note string `json:"note" validate:"present"`
+				Name string `json:"name" validate:"required"`
+				When string `json:"when" validate:"datetime=2006-01-02"`
+				Tag  string `json:"tag"`
+			}
+		}
+	}
+	for _, ctype := range []string{frForm, "multipart"} {
+		send := func(form string) int {
+			ct, body := frForm, form
+			if ctype == "multipart" {
+				var parts [][]string
+				for _, kv := range strings.Split(form, "&") {
+					k, v, _ := strings.Cut(kv, "=")
+					parts = append(parts, []string{k, v})
+				}
+				ct, body = "multipart/form-data; boundary=b", string(buildMultipartBody("b", parts))
+			}
+			code, _ := frBind[E](t, ct, body, func(*E) string { return "" })
+			return code
+		}
+		assert.Equal(t, 200, send("code=abc&note=&name=x&tag="), "%s: empty present and optional values", ctype)
+		assert.Equal(t, 400, send("code=&note=&name=x"), "%s: empty value under len=3", ctype)
+		assert.Equal(t, 400, send("code=abc&note=&name="), "%s: empty required value", ctype)
+		assert.Equal(t, 400, send("code=abc&note=&name=x&when="), "%s: empty datetime", ctype)
+	}
+}
+
+func TestAuditPrimitiveFromEmptyString(t *testing.T) {
+	v, err := utils.PrimitiveFromStr(reflect.String, "")
+	assert.NoError(t, err)
+	assert.Equal(t, "", v)
+}
+
+// Audit SEC-03: an empty or missing query, header or path value of a required
+// or present field reports that rule, whatever the field's type.
+func TestAuditMissingParamReportsPresenceRule(t *testing.T) {
+	type S struct {
+		Request struct {
+			Query struct {
+				N    int       `json:"n" validate:"required"`
+				At   time.Time `json:"at" validate:"present"`
+				Name string    `json:"name" validate:"present"`
+			}
+		}
+	}
+	r := NewRouter()
+	r.Get("/x", DefineHandler(RouteOptions{Info: frInfo, Schema: &S{}, Handler: func(c Context) error {
+		_, err := ValidateAndBind[S](c)
+		var report *errReport
+		if errors.As(err, &report) {
+			return c.SendString(400, report.rule)
+		}
+		return err
+	}}))
+	for query, rule := range map[string]string{
+		"at=2026-01-02T15:04:05Z&name=x":    "required",
+		"n=&at=2026-01-02T15:04:05Z&name=x": "required",
+		"n=1&name=x":                        "present",
+		"n=1&at=&name=x":                    "present",
+		"n=1&at=2026-01-02T15:04:05Z":       "present",
+	} {
+		q := map[string]string{}
+		for _, kv := range strings.Split(query, "&") {
+			k, v, _ := strings.Cut(kv, "=")
+			q[k] = v
+		}
+		resp, err := r.Test(TestOptions{Method: "GET", Path: "/x", Query: q})
+		require.NoError(t, err)
+		assert.Equal(t, "400 "+rule, fmt.Sprint(resp.Code(), " ", resp.BodyString()), query)
+	}
+}
+
+// Audit SEC-10: a declared content-type picks the body parser even when it is
+// JSON; only a route that declares none falls back to the request's header.
+// A selective ValidateAndBind that skips the body refuses an encoded body as
+// the validating path does, so it binds nothing.
+func TestAuditDeclaredContentTypeAndEncoding(t *testing.T) {
+	type Declared struct {
+		Request struct {
+			Header struct {
+				ContentType string `json:"content-type" default:"application/json"`
+			}
+			Body struct {
+				Name string `json:"name" validate:"required"`
+			}
+		}
+	}
+	type Undeclared struct {
+		Request struct {
+			Body struct {
+				Name string `json:"name" validate:"required"`
+			}
+		}
+	}
+	read := func(name string) string { return name }
+	code, _ := frBind[Declared](t, frForm, "name=x", func(s *Declared) string { return read(s.Request.Body.Name) })
+	assert.Equal(t, 400, code, "form body on a route that declares JSON")
+	code, got := frBind[Declared](t, frJSON, `{"name":"x"}`, func(s *Declared) string { return read(s.Request.Body.Name) })
+	assert.Equal(t, "200 x", fmt.Sprint(code, " ", got))
+	code, got = frBind[Undeclared](t, frForm, "name=x", func(s *Undeclared) string { return read(s.Request.Body.Name) })
+	assert.Equal(t, "200 x", fmt.Sprint(code, " ", got), "undeclared routes keep the documented fallback")
+
+	type Q struct {
+		Request struct {
+			Query struct {
+				ID string `json:"id"`
+			}
+			Body struct {
+				Name string `json:"name"`
+			}
+		}
+	}
+	r := NewRouter()
+	r.Post("/q", DefineHandler(RouteOptions{Info: frInfo, Schema: &Q{}, Handler: func(c Context) error {
+		s, err := ValidateAndBind[Q](c, Query)
+		if err != nil {
+			return err
+		}
+		return c.SendString(200, s.Request.Body.Name)
+	}}))
+	for enc, want := range map[string]string{"": "x", "identity": "x", "gzip": ""} {
+		headers := map[string]string{"Content-Type": frJSON}
+		if enc != "" {
+			headers["Content-Encoding"] = enc
+		}
+		resp, err := r.Test(TestOptions{Method: "POST", Path: "/q", Headers: headers, Body: strings.NewReader(`{"name":"x"}`)})
+		require.NoError(t, err)
+		assert.Equal(t, "200 "+want, fmt.Sprint(resp.Code(), " ", resp.BodyString()), "Content-Encoding %q", enc)
+	}
+}
+
+// Audit SEC-11: a JSON number too large for float32 or float64 is refused
+// rather than bound as an infinity, and an any field's string is decoded with
+// JSON escapes, not Go's.
+func TestAuditJSONFloatRangeAndAnyStrings(t *testing.T) {
+	type Floats struct {
+		Request struct {
+			Body struct {
+				F32 float32 `json:"f32"`
+				F64 float64 `json:"f64"`
+			}
+		}
+	}
+	// fastjson also reads NaN and Inf, which JSON has no form for.
+	for _, body := range []string{`{"f32":1e400}`, `{"f32":-1e400}`, `{"f64":1e400}`, `{"f64":-1e400}`,
+		`{"f32":NaN}`, `{"f64":nan}`, `{"f64":Inf}`, `{"f32":-inf}`} {
+		code, _ := frBind[Floats](t, frJSON, body, func(*Floats) string { return "" })
+		assert.Equal(t, 400, code, body)
+	}
+	code, got := frBind[Floats](t, frJSON, `{"f32":1.5,"f64":1e300}`, func(s *Floats) string {
+		return fmt.Sprint(s.Request.Body.F32, " ", s.Request.Body.F64)
+	})
+	assert.Equal(t, "200 1.5 1e+300", fmt.Sprint(code, " ", got))
+
+	type Any struct {
+		Request struct {
+			Body struct {
+				V any `json:"v"`
+			}
+		}
+	}
+	code, got = frBind[Any](t, frJSON, `{"v":"a\/b \uD83D\uDE00 \u00e9"}`, func(s *Any) string {
+		return fmt.Sprint(s.Request.Body.V)
+	})
+	assert.Equal(t, "200 a/b 😀 é", fmt.Sprint(code, " ", got))
+	for _, body := range []string{`{"v":1e400}`, `{"v":NaN}`, `{"v":-Inf}`} {
+		code, _ = frBind[Any](t, frJSON, body, func(*Any) string { return "" })
+		assert.Equal(t, 400, code, body)
+	}
+}
+
+// Audit SEC-11: a map's entries stop at the first one that fails, and that is
+// the one reported.
+func TestAuditJSONMapReportsFirstBadEntry(t *testing.T) {
+	type S struct {
+		Request struct {
+			Body struct {
+				Counts map[string]int `json:"counts"`
+			}
+		}
+	}
+	r := NewRouter()
+	r.Post("/x", DefineHandler(RouteOptions{Info: frInfo, Schema: &S{}, Handler: func(c Context) error {
+		_, err := ValidateAndBind[S](c)
+		var report *errReport
+		if errors.As(err, &report) {
+			return c.SendString(400, report.schemaValue)
+		}
+		return c.SendString(200, "ok")
+	}}))
+	resp, err := r.Test(TestOptions{Method: "POST", Path: "/x", Headers: map[string]string{"Content-Type": frJSON},
+		Body: strings.NewReader(`{"counts":{"a":"x","b":1,"c":"y"}}`)})
+	require.NoError(t, err)
+	assert.Equal(t, "400 counts.a", fmt.Sprint(resp.Code(), " ", resp.BodyString()))
+}
+
+// Audit API-11: the content-type header field is found whatever its case, so
+// the document and the parser agree on a body's declared type.
+func TestAuditContentTypeFieldAnyCase(t *testing.T) {
+	type S struct {
+		Request struct {
+			Header struct {
+				ContentType string `json:"CONTENT-TYPE" default:"application/x-www-form-urlencoded"`
+			}
+			Body struct {
+				Name string `json:"name" validate:"required"`
+			}
+		}
+		Ok struct {
+			Header struct {
+				ContentType string `json:"Content-Type" default:"text/plain"`
+			}
+			Body string
+		}
+	}
+	// The declared form type is parsed, whatever the request says.
+	code, got := frBind[S](t, frJSON, "name=x", func(s *S) string { return s.Request.Body.Name })
+	assert.Equal(t, "200 x", fmt.Sprint(code, " ", got))
+
+	compiled := NewRouter().(*serveMux).compileSchema(&S{}, Info{})
+	compiled.specs.normalize("POST", "/x")
+	_, ok := compiled.specs.RequestBody.Content["application/x-www-form-urlencoded"]
+	assert.True(t, ok, "request body content %v", compiled.specs.RequestBody.Content)
+	_, ok = compiled.specs.Responses["200"].Content["text/plain"]
+	assert.True(t, ok, "response content %v", compiled.specs.Responses["200"].Content)
 }

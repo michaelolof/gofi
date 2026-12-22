@@ -25,6 +25,10 @@ var RewriteConfigDefault = RewriteConfig{
 // see (c.Path()), but the route, its middleware chain and its authorization
 // have already been chosen from the original path. It does not re-route the
 // request to another handler.
+//
+// In a wildcard rule ("/old/*": "/new/$1"), the capture replaces $1 and every
+// run of slashes in the result is collapsed to one. Exact rules use the
+// target as written.
 func Rewrite(config ...RewriteConfig) gofi.MiddlewareFunc {
 	// Set default config
 	cfg := RewriteConfigDefault
@@ -62,8 +66,7 @@ func Rewrite(config ...RewriteConfig) gofi.MiddlewareFunc {
 				// The capture is decoded and SetPath decodes again, so escape
 				// '%' to keep "%252e%252e" from becoming "..".
 				capture := strings.ReplaceAll(path[len(prefix):], "%", "%25")
-				target := strings.ReplaceAll(replacement, "$1", capture)
-				target = strings.ReplaceAll(target, "//", "/")
+				target := collapseSlashes(strings.ReplaceAll(replacement, "$1", capture))
 
 				// Rewrite the path internally
 				c.Request().Context().Request.URI().SetPath(target)
@@ -73,4 +76,21 @@ func Rewrite(config ...RewriteConfig) gofi.MiddlewareFunc {
 
 		return c.Next()
 	}
+}
+
+// collapseSlashes replaces every run of slashes in p with one slash. It
+// returns p itself when there is nothing to collapse.
+func collapseSlashes(p string) string {
+	if !strings.Contains(p, "//") {
+		return p
+	}
+	var b strings.Builder
+	b.Grow(len(p))
+	for i := 0; i < len(p); i++ {
+		if p[i] == '/' && i > 0 && p[i-1] == '/' {
+			continue
+		}
+		b.WriteByte(p[i])
+	}
+	return b.String()
 }

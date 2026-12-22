@@ -25,17 +25,18 @@ func KindIsNumber(k reflect.Kind) bool {
 	}
 }
 
+// PrimitiveKindIsEmpty reports whether val, a value of the primitive kind k,
+// is nil or the zero value of its type: of any width, and of named types such
+// as `type Region string`. It reports false for kinds that aren't primitive.
 func PrimitiveKindIsEmpty(k reflect.Kind, val any) bool {
-	switch k {
-	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64, reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Float32, reflect.Float64:
-		var empty any = 0
-		return empty == val
-	case reflect.String:
-		var empty any = ""
-		return empty == val
-	default:
+	if !IsPrimitiveKind(k) {
 		return false
 	}
+	if val == nil {
+		return true
+	}
+	v := reflect.ValueOf(val)
+	return IsPrimitiveKind(v.Kind()) && v.IsZero()
 }
 
 func AnyValueToFloat(val any) (float64, error) {

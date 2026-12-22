@@ -24,15 +24,10 @@ func isSingleFileField(fieldVal reflect.Value) bool {
 	return fieldVal.IsValid() && fieldVal.Type() == fileHeaderPtrType
 }
 
+// isMultiFileField reports whether fieldVal is a []*multipart.FileHeader. A
+// fixed-size array can't take however many files are sent, so it is not one.
 func isMultiFileField(fieldVal reflect.Value) bool {
-	if !fieldVal.IsValid() {
-		return false
-	}
-	k := fieldVal.Kind()
-	if k != reflect.Slice && k != reflect.Array {
-		return false
-	}
-	return fieldVal.Type().Elem() == fileHeaderPtrType
+	return fieldVal.IsValid() && fieldVal.Kind() == reflect.Slice && fieldVal.Type().Elem() == fileHeaderPtrType
 }
 
 func (m *MultipartBodyParser) Match(contentType string) bool {
@@ -51,19 +46,17 @@ func (m *MultipartBodyParser) ValidateAndDecodeRequest(r io.ReadCloser, opts Req
 
 	bsMax := m.MaxRequestSize
 	if bsMax == 0 {
-		bsMax = 32 << 20 // 32MB default for multipart
+		bsMax = requestBodyLimit(opts.Context, 32<<20)
 	}
 	if bsMax < 0 {
 		return fmt.Errorf("gofi: negative multipart MaxRequestSize %d", bsMax)
 	}
 
 	// Get multipart form from fasthttp via the adapter. The transport has
-	// already buffered the body, so enforce the parser limit before parsing.
+	// already buffered the body, so enforce the parser limit before parsing,
+	// on the larger of the declared and the buffered size.
 	fctx := req.Context()
-	size := int64(fctx.Request.Header.ContentLength())
-	if size < 0 {
-		size = int64(len(fctx.Request.Body()))
-	}
+	size := max(int64(fctx.Request.Header.ContentLength()), int64(len(fctx.Request.Body())))
 	if size > bsMax {
 		return newBodyTooLargeError()
 	}
@@ -135,7 +128,12 @@ func (m *MultipartBodyParser) ValidateAndDecodeRequest(r io.ReadCloser, opts Req
 			isSingleFile := isSingleFileField(fieldVal)
 			isMultiFile := isMultiFileField(fieldVal)
 			filePresent := fileOk && len(files) > 0
-			textPresent := ok
+
+			// A file is never read as a text value, and a text value sent
+			// beside it must not be bound without the file being refused.
+			if filePresent && !isSingleFile && !isMultiFile {
+				return newErrReport(RequestErr, schemaBody, key, "typeMismatch", errors.New("this field doesn't accept a file; declare it as *multipart.FileHeader"))
+			}
 
 			// Category-aware presence check (§6.2).
 			// File fields require an actual uploaded file; text fields
@@ -149,24 +147,27 @@ func (m *MultipartBodyParser) ValidateAndDecodeRequest(r io.ReadCloser, opts Req
 				}
 			}
 
-			// Handle Files — only for genuine file-typed fields.
-			// filePresent already guarantees len(files) > 0 for required
-			// fields; for optional fields we bind only when files exist.
-			if fileOk {
-				if isMultiFile {
-					slice := reflect.MakeSlice(fieldVal.Type(), len(files), len(files))
-					for i, file := range files {
-						slice.Index(i).Set(reflect.ValueOf(file))
-					}
-					if err := m.bindValue(fieldVal, slice.Interface()); err != nil {
-						return newErrReport(RequestErr, schemaBody, key, "typeMismatch", err)
-					}
-				} else if isSingleFile && len(files) > 0 {
-					if err := m.bindValue(fieldVal, files[0]); err != nil {
-						return newErrReport(RequestErr, schemaBody, key, "typeMismatch", err)
-					}
-				} else if !textPresent {
-					return newErrReport(RequestErr, schemaBody, key, "typeMismatch", errors.New("this field doesn't accept a file; declare it as *multipart.FileHeader"))
+			// A file field has at least one file here. Its rules (min, max, custom
+			// rules) check the files before they are bound.
+			if isMultiFile {
+				slice := reflect.MakeSlice(fieldVal.Type(), len(files), len(files))
+				for i, file := range files {
+					slice.Index(i).Set(reflect.ValueOf(file))
+				}
+				if err := runValidation(slice.Interface(), RequestErr, schemaBody, key, rule.rules); err != nil {
+					return err
+				}
+				if err := m.bindValue(fieldVal, slice.Interface()); err != nil {
+					return newErrReport(RequestErr, schemaBody, key, "typeMismatch", err)
+				}
+				continue
+			}
+			if isSingleFile {
+				if err := runValidation(files[0], RequestErr, schemaBody, key, rule.rules); err != nil {
+					return err
+				}
+				if err := m.bindValue(fieldVal, files[0]); err != nil {
+					return newErrReport(RequestErr, schemaBody, key, "typeMismatch", err)
 				}
 				continue
 			}
@@ -296,8 +297,9 @@ func (m *MultipartBodyParser) bindValue(field reflect.Value, val any) error {
 // bindStruct binds the nested fields under path. Errors and validation mirror
 // the top level, reported against the full dotted field name.
 func (m *MultipartBodyParser) bindStruct(form map[string][]string, dest reflect.Value, rules *RuleDef, path string) error {
-	if dest.Kind() == reflect.Pointer {
-		dest = dest.Elem()
+	dest, err := formStructTarget(dest, path)
+	if err != nil {
+		return err
 	}
 	for key, rule := range rules.properties {
 		name := path + "." + key

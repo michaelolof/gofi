@@ -3,17 +3,22 @@ package websocket
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
+	"net/url"
 	"reflect"
 	"runtime/debug"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/fasthttp/websocket"
 	"github.com/michaelolof/gofi"
+	"github.com/valyala/fasthttp"
 )
 
 type Conn = websocket.Conn
@@ -35,13 +40,22 @@ type HandshakePolicy struct {
 }
 
 // RuntimeOptions configures operational websocket behavior for DefineWebSocket.
+// Negative limits or timeouts panic when the route is defined.
 type RuntimeOptions struct {
-	Upgrader        *Config
+	Upgrader *Config
+	// MaxMessageBytes limits the size of an inbound message. Zero means no
+	// limit, so set it on every route that accepts untrusted clients.
 	MaxMessageBytes int
 	ReadTimeout     time.Duration
 	WriteTimeout    time.Duration
 	Hooks           Hooks
 	Registry        *SessionRegistry
+	// CheckOrigin decides whether to accept the handshake's Origin, with the
+	// request's gofi.Context; SameOrigin is the usual choice behind a
+	// TrustPolicy. A refused origin gets 403. When nil, Upgrader.CheckOrigin
+	// applies, and without one the upgrader's default compares the Origin
+	// host with the raw Host header. Setting both panics.
+	CheckOrigin func(c gofi.Context) bool
 }
 
 // Session wraps a websocket connection with the request context snapshot.
@@ -49,11 +63,18 @@ type RuntimeOptions struct {
 //
 // Session write helpers (WriteMessage, WriteJSON, WriteError) are safe to call
 // from multiple goroutines; they are serialized internally. Reads must happen
-// on one goroutine at a time. Direct use of Conn() bypasses this protection:
-// the underlying connection supports one concurrent writer and one concurrent
-// reader, and panics on concurrent writes.
+// on one goroutine at a time. Close, CloseWithReason and draining are safe to
+// call while another goroutine reads or writes. Direct use of Conn() bypasses
+// this protection: the underlying connection supports one concurrent writer
+// and one concurrent reader, and panics on concurrent writes.
 type Session struct {
-	writeMu        sync.Mutex
+	writeMu sync.Mutex
+	// lifeMu orders Close, CloseWithReason and draining with the end of the
+	// session. Once ended, fasthttp owns the hijacked connection again and
+	// may reuse it, so the Session no longer touches it.
+	lifeMu         sync.Mutex
+	ended          bool
+	closed         atomic.Bool
 	conn           *Conn
 	ctx            gofi.Context
 	inboundSchema  any
@@ -63,10 +84,12 @@ type Session struct {
 	registry       *SessionRegistry
 }
 
-// Options configures websocket handler behavior.
+// Options configures websocket handler behavior. Negative limits or timeouts
+// panic when the handler is built.
 type Options struct {
 	Upgrader *Config
-	// Limits inbound message size when > 0.
+	// MaxMessageBytes limits the size of an inbound message. Zero means no
+	// limit, so set it on every route that accepts untrusted clients.
 	MaxMessageBytes int
 	// Per-operation read/write deadlines when > 0.
 	ReadTimeout  time.Duration
@@ -82,6 +105,9 @@ type Options struct {
 	Hooks Hooks
 	// Optional registry to track and drain active sessions.
 	Registry *SessionRegistry
+	// CheckOrigin decides whether to accept the handshake's Origin. See
+	// RuntimeOptions.CheckOrigin.
+	CheckOrigin func(c gofi.Context) bool
 }
 
 // WebSocketOptions defines websocket route options and composes the transport/runtime Options.
@@ -127,7 +153,13 @@ var defaultUpgrader = websocket.FastHTTPUpgrader{}
 
 // DefineWebSocket constructs a gofi.RouteOptions using websocket-specific options.
 // The provided handler receives both gofi.Context and Session for ergonomic access.
+// It panics on an unknown Handshake.Mode and on invalid Runtime options.
 func DefineWebSocket(opts WebSocketOptions) gofi.RouteOptions {
+	switch opts.Handshake.Mode {
+	case "", HandshakeAuto, HandshakeOff, HandshakeSelective:
+	default:
+		panic(fmt.Sprintf("gofi/websocket: unknown HandshakePolicy.Mode %q; use HandshakeAuto, HandshakeOff or HandshakeSelective", opts.Handshake.Mode))
+	}
 	handlerOpts := Options{
 		Upgrader:        opts.Runtime.Upgrader,
 		MaxMessageBytes: opts.Runtime.MaxMessageBytes,
@@ -135,6 +167,7 @@ func DefineWebSocket(opts WebSocketOptions) gofi.RouteOptions {
 		WriteTimeout:    opts.Runtime.WriteTimeout,
 		Hooks:           opts.Runtime.Hooks,
 		Registry:        opts.Runtime.Registry,
+		CheckOrigin:     opts.Runtime.CheckOrigin,
 	}
 	applyHandshakePolicy(&handlerOpts, opts.Handshake, opts.Schema != nil)
 
@@ -168,13 +201,57 @@ func applyHandshakePolicy(runtime *Options, policy HandshakePolicy, hasSchema bo
 		}
 		runtime.HandshakeSelectors = append([]gofi.RequestSchema(nil), policy.Selectors...)
 		return
-	case "", HandshakeAuto:
-		runtime.ValidateHandshake = true
-		return
-	default:
+	default: // "" or HandshakeAuto; DefineWebSocket rejects other modes
 		runtime.ValidateHandshake = true
 		return
 	}
+}
+
+// checkOptions panics on options that are mistakes at registration time.
+func checkOptions(opts Options) {
+	if opts.MaxMessageBytes < 0 {
+		panic("gofi/websocket: negative MaxMessageBytes")
+	}
+	if opts.ReadTimeout < 0 {
+		panic("gofi/websocket: negative ReadTimeout")
+	}
+	if opts.WriteTimeout < 0 {
+		panic("gofi/websocket: negative WriteTimeout")
+	}
+	if opts.CheckOrigin != nil && opts.Upgrader != nil && opts.Upgrader.CheckOrigin != nil {
+		panic("gofi/websocket: both CheckOrigin and Upgrader.CheckOrigin are set; set one")
+	}
+}
+
+// SameOrigin reports whether a handshake's Origin names the scheme and host
+// the request was made to, as gofi.Scheme and gofi.Host resolve them: behind
+// a TrustPolicy, the ones the trusted proxy reported. Hosts compare without
+// case, and a default port (443 for https, 80 for http) is ignored. A request
+// without an Origin header, as sent by non-browser clients, is accepted. Use
+// it as RuntimeOptions.CheckOrigin or Options.CheckOrigin.
+func SameOrigin(c gofi.Context) bool {
+	origin := c.HeaderVal("Origin")
+	if origin == "" {
+		return true
+	}
+	u, err := url.Parse(origin)
+	if err != nil || u.Host == "" || u.User != nil || u.Opaque != "" ||
+		(u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" {
+		return false
+	}
+	scheme := gofi.Scheme(c)
+	if !strings.EqualFold(u.Scheme, scheme) {
+		return false
+	}
+	return strings.EqualFold(withoutDefaultPort(u.Host, scheme), withoutDefaultPort(gofi.Host(c), scheme))
+}
+
+func withoutDefaultPort(host, scheme string) string {
+	port := ":80"
+	if scheme == "https" {
+		port = ":443"
+	}
+	return strings.TrimSuffix(host, port)
 }
 
 // NewSessionRegistry creates an active-session registry for graceful shutdown/draining.
@@ -278,6 +355,10 @@ func (r *SessionRegistry) untrack(s *Session) {
 }
 
 // Context returns the request context snapshot associated with the ws session.
+// Its Context() is the session's Go context: it ends when the session ends or
+// the server shuts down, not with the upgrade request, and it carries the
+// values middleware set on the upgrade request's context with
+// gofi.SetRequestContext, such as an authenticated principal.
 func (s *Session) Context() gofi.Context {
 	return s.ctx
 }
@@ -295,6 +376,9 @@ func (s *Session) Conn() *Conn {
 
 // ReadMessage reads a message frame from the websocket connection.
 func (s *Session) ReadMessage() (int, []byte, error) {
+	if s.closed.Load() {
+		return 0, nil, net.ErrClosed
+	}
 	if s.readTimeout > 0 {
 		_ = s.conn.SetReadDeadline(time.Now().Add(s.readTimeout))
 	}
@@ -305,6 +389,9 @@ func (s *Session) ReadMessage() (int, []byte, error) {
 func (s *Session) WriteMessage(mt int, data []byte) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
+	if s.closed.Load() {
+		return net.ErrClosed
+	}
 	if s.writeTimeout > 0 {
 		_ = s.conn.SetWriteDeadline(time.Now().Add(s.writeTimeout))
 	}
@@ -378,36 +465,76 @@ func (s *Session) ValidateOutbound(v any) error {
 	return validatePayloadSchema(s.ctx, v, s.outboundSchema, "outbound")
 }
 
-// Close closes the underlying websocket connection.
+// Close closes the underlying websocket connection. It is safe to call while
+// another goroutine reads or writes, and after the session has ended.
 //
 // fasthttp closes a hijacked connection only after the session handler
-// returns, so Close also expires the read and write deadlines: a handler
-// blocked in a read or write returns promptly with an error.
+// returns, so Close also expires the network connection's read and write
+// deadlines: a handler blocked in a read or write returns promptly with an
+// error, and later reads and writes through the Session return net.ErrClosed.
 func (s *Session) Close() error {
+	s.lifeMu.Lock()
+	defer s.lifeMu.Unlock()
+	return s.closeLocked()
+}
+
+// closeLocked closes the session; lifeMu is held.
+func (s *Session) closeLocked() error {
+	s.closed.Store(true)
+	if s.ended {
+		return nil
+	}
 	now := time.Now()
+	// Both deadlines are set on the network connection, which allows it
+	// concurrently; the websocket connection's own write deadline does not.
 	_ = s.conn.SetReadDeadline(now)
-	_ = s.conn.SetWriteDeadline(now)
+	_ = s.conn.UnderlyingConn().SetWriteDeadline(now)
 	return s.conn.Close()
 }
 
 // shutdown sends a "going away" close frame, then closes the session.
 func (s *Session) shutdown() {
-	_ = s.conn.WriteControl(CloseMessage, websocket.FormatCloseMessage(websocket.CloseGoingAway, "server shutting down"), time.Now().Add(time.Second))
-	_ = s.Close()
+	s.lifeMu.Lock()
+	defer s.lifeMu.Unlock()
+	if !s.ended {
+		_ = s.conn.WriteControl(CloseMessage, websocket.FormatCloseMessage(websocket.CloseGoingAway, "server shutting down"), time.Now().Add(time.Second))
+	}
+	_ = s.closeLocked()
 }
 
-// CloseWithReason writes a close control frame with code/reason and then closes the socket.
+// CloseWithReason writes a close control frame with code/reason and then
+// closes the socket. Like Close, it is safe to call while another goroutine
+// reads or writes. After the session has ended it returns net.ErrClosed.
 func (s *Session) CloseWithReason(code int, reason string) error {
+	s.lifeMu.Lock()
+	defer s.lifeMu.Unlock()
+	if s.ended {
+		return net.ErrClosed
+	}
 	deadline := time.Now().Add(2 * time.Second)
 	if s.writeTimeout > 0 {
 		deadline = time.Now().Add(s.writeTimeout)
 	}
 	err := s.conn.WriteControl(CloseMessage, websocket.FormatCloseMessage(code, reason), deadline)
-	closeErr := s.Close()
+	closeErr := s.closeLocked()
 	if err != nil {
 		return err
 	}
 	return closeErr
+}
+
+// end marks the session over when its handler has returned, before fasthttp
+// takes the connection back. A write still in flight from another goroutine
+// is cut short and waited for.
+func (s *Session) end() {
+	s.lifeMu.Lock()
+	s.closed.Store(true)
+	_ = s.conn.UnderlyingConn().SetWriteDeadline(time.Now())
+	s.ended = true
+	s.lifeMu.Unlock()
+	// Taking the write lock waits for a write in flight to finish.
+	s.writeMu.Lock()
+	s.writeMu.Unlock()
 }
 
 // New returns a new Gofi WebSocket handler.
@@ -440,6 +567,43 @@ func NewWithContextAndConfig(handler func(gofi.Context, *Conn) error, upgrader C
 
 // NewWithContextAndOptions returns a new context-aware Gofi WebSocket handler with validation options.
 func NewWithContextAndOptions(handler func(gofi.Context, *Conn) error, opts Options) gofi.HandlerFunc {
+	return newUpgradeHandler(opts, func(s *Session) error {
+		return handler(s.ctx, s.conn)
+	})
+}
+
+// NewWithSessionAndConfig returns a new Session-based Gofi WebSocket handler with a custom Upgrader.
+func NewWithSessionAndConfig(handler func(*Session) error, upgrader Config) gofi.HandlerFunc {
+	return NewWithSessionAndOptions(handler, Options{Upgrader: &upgrader})
+}
+
+// NewWithSessionAndOptions returns a new Session-based Gofi WebSocket handler with validation options.
+func NewWithSessionAndOptions(handler func(*Session) error, opts Options) gofi.HandlerFunc {
+	return newUpgradeHandler(opts, handler)
+}
+
+// Refusals before the upgrade, reported to Hooks.OnUpgradeError.
+var (
+	errDraining        = errors.New("websocket server draining")
+	errSessionLimit    = errors.New("websocket session limit reached")
+	errUpgradeRequired = errors.New("websocket upgrade required")
+)
+
+// sessionContext is a session's Go context: cancellation from the session's
+// own context, which ends with the session or at server shutdown, and values
+// from the upgrade request's context, such as an authenticated principal.
+type sessionContext struct {
+	context.Context
+	values context.Context
+}
+
+func (c sessionContext) Value(key any) any { return c.values.Value(key) }
+
+// newUpgradeHandler is the upgrade path every constructor shares. The Session
+// it builds is the one the registry tracks and run receives, so draining and
+// the handler's writes share one write lock.
+func newUpgradeHandler(opts Options, run func(*Session) error) gofi.HandlerFunc {
+	checkOptions(opts)
 	upgrader := defaultUpgrader
 	if opts.Upgrader != nil {
 		upgrader = *opts.Upgrader
@@ -449,16 +613,22 @@ func NewWithContextAndOptions(handler func(gofi.Context, *Conn) error, opts Opti
 		if opts.Hooks.OnUpgradeAttempt != nil {
 			opts.Hooks.OnUpgradeAttempt(c)
 		}
+		refuse := func(status int, err error) error {
+			if opts.Hooks.OnUpgradeError != nil {
+				opts.Hooks.OnUpgradeError(c, err)
+			}
+			return c.SendString(status, err.Error())
+		}
 
 		if opts.Registry != nil && opts.Registry.IsDraining() {
-			return c.SendString(http.StatusServiceUnavailable, "websocket server draining")
+			return refuse(http.StatusServiceUnavailable, errDraining)
 		}
 		if opts.Registry.full() {
-			return c.SendString(http.StatusServiceUnavailable, "websocket session limit reached")
+			return refuse(http.StatusServiceUnavailable, errSessionLimit)
 		}
 
 		if !websocket.FastHTTPIsWebSocketUpgrade(c.Request().FastHTTPContext()) {
-			return c.SendString(http.StatusUpgradeRequired, "websocket upgrade required")
+			return refuse(http.StatusUpgradeRequired, errUpgradeRequired)
 		}
 
 		if opts.ValidateHandshake || len(opts.HandshakeSelectors) > 0 {
@@ -469,19 +639,33 @@ func NewWithContextAndOptions(handler func(gofi.Context, *Conn) error, opts Opti
 				err = gofi.Validate(c)
 			}
 			if err != nil {
+				if opts.Hooks.OnUpgradeError != nil {
+					opts.Hooks.OnUpgradeError(c, err)
+				}
 				return err
 			}
 		}
 
+		u := &upgrader
+		if opts.CheckOrigin != nil {
+			checked := upgrader
+			checked.CheckOrigin = func(*fasthttp.RequestCtx) bool { return opts.CheckOrigin(c) }
+			u = &checked
+		}
+
 		cc := c.Copy()
 		// The session context ends when the session ends or the server shuts
-		// down; it does not end with the HTTP upgrade request.
+		// down; it does not end with the HTTP upgrade request. It keeps the
+		// values middleware put on the request context.
 		sessionCtx, cancelSession := context.WithCancel(gofi.ServerContext(c))
-		_ = gofi.SetRequestContext(cc, sessionCtx)
-		err := upgrader.Upgrade(c.Request().FastHTTPContext(), func(conn *websocket.Conn) {
+		_ = gofi.SetRequestContext(cc, sessionContext{Context: sessionCtx, values: c.Context()})
+		err := u.Upgrade(c.Request().FastHTTPContext(), func(conn *websocket.Conn) {
 			// The session runs on fasthttp's hijack goroutine, after HTTP
 			// middleware (including Recover) has returned. Contain panics here.
-			// This deferred call runs last, after the cleanup below.
+			// Deferred calls run in reverse: untracking and OnSessionEnd,
+			// ending the Session and closing the connection, the recovery,
+			// then cancelling the session context. The connection is closed
+			// even if a hook panics.
 			defer cancelSession()
 			defer func() {
 				if r := recover(); r != nil {
@@ -490,6 +674,19 @@ func NewWithContextAndOptions(handler func(gofi.Context, *Conn) error, opts Opti
 						opts.Hooks.OnSessionError(cc, fmt.Errorf("websocket session panicked: %v", r))
 					}
 				}
+			}()
+			session := &Session{
+				conn:           conn,
+				ctx:            cc,
+				inboundSchema:  opts.InboundSchema,
+				outboundSchema: opts.OutboundSchema,
+				readTimeout:    opts.ReadTimeout,
+				writeTimeout:   opts.WriteTimeout,
+				registry:       opts.Registry,
+			}
+			defer func() {
+				session.end()
+				_ = conn.Close()
 			}()
 
 			if opts.MaxMessageBytes > 0 {
@@ -501,35 +698,26 @@ func NewWithContextAndOptions(handler func(gofi.Context, *Conn) error, opts Opti
 			if opts.WriteTimeout > 0 {
 				_ = conn.SetWriteDeadline(time.Now().Add(opts.WriteTimeout))
 			}
-			session := &Session{
-				conn:         conn,
-				ctx:          cc,
-				readTimeout:  opts.ReadTimeout,
-				writeTimeout: opts.WriteTimeout,
-				registry:     opts.Registry,
-			}
 
-			if opts.Registry != nil && !opts.Registry.track(session) {
+			if !opts.Registry.track(session) {
 				_ = session.CloseWithReason(1013, "server draining")
 				return
 			}
 
+			// Registered before OnSessionStart, so a panicking start hook
+			// still untracks the session.
 			start := time.Now()
+			defer func() {
+				opts.Registry.untrack(session)
+				if opts.Hooks.OnSessionEnd != nil {
+					opts.Hooks.OnSessionEnd(cc, time.Since(start))
+				}
+			}()
 			if opts.Hooks.OnSessionStart != nil {
 				opts.Hooks.OnSessionStart(cc)
 			}
 
-			defer func() {
-				if opts.Registry != nil {
-					opts.Registry.untrack(session)
-				}
-				if opts.Hooks.OnSessionEnd != nil {
-					opts.Hooks.OnSessionEnd(cc, time.Since(start))
-				}
-				_ = conn.Close()
-			}()
-
-			if err := handler(cc, conn); err != nil {
+			if err := run(session); err != nil {
 				// Since the connection is already hijacked, we cannot propagate this error
 				// back to the normal Gofi HTTP response cycle. Just drop or log it.
 				if opts.Hooks.OnSessionError != nil {
@@ -560,26 +748,6 @@ func NewWithContextAndOptions(handler func(gofi.Context, *Conn) error, opts Opti
 
 		return nil
 	}
-}
-
-// NewWithSessionAndConfig returns a new Session-based Gofi WebSocket handler with a custom Upgrader.
-func NewWithSessionAndConfig(handler func(*Session) error, upgrader Config) gofi.HandlerFunc {
-	return NewWithSessionAndOptions(handler, Options{Upgrader: &upgrader})
-}
-
-// NewWithSessionAndOptions returns a new Session-based Gofi WebSocket handler with validation options.
-func NewWithSessionAndOptions(handler func(*Session) error, opts Options) gofi.HandlerFunc {
-	return NewWithContextAndOptions(func(c gofi.Context, conn *Conn) error {
-		return handler(&Session{
-			conn:           conn,
-			ctx:            c,
-			inboundSchema:  opts.InboundSchema,
-			outboundSchema: opts.OutboundSchema,
-			readTimeout:    opts.ReadTimeout,
-			writeTimeout:   opts.WriteTimeout,
-			registry:       opts.Registry,
-		})
-	}, opts)
 }
 
 // validatePayloadSchema checks payload against schema's type and validate

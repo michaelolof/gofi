@@ -67,12 +67,14 @@ func (s *FasthttpServer) Router() Router {
 	return s.mux
 }
 
-// Listen starts the fasthttp server on the given address (e.g. ":4000").
+// Listen starts the fasthttp server on the given address (e.g. ":4000"). A
+// bare port ("4000") listens on every interface, and "" on ":8080", as with
+// Router.Listen.
 func (s *FasthttpServer) Listen(addr string) error {
 	if err := s.applyRouterConfig(); err != nil {
 		return err
 	}
-	ln, err := net.Listen("tcp", addr)
+	ln, err := net.Listen("tcp", listenAddr(addr))
 	if err != nil {
 		return err
 	}

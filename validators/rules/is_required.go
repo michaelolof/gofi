@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"time"
 
 	"github.com/michaelolof/gofi/utils"
 )
@@ -51,7 +52,12 @@ func IsRequired(c ValidatorContext) func(arg any) error {
 
 		// Non-pointer structs are always present in Go — they cannot be nil.
 		// Their field contents are validated individually, not via IsZero on the struct itself.
+		// A time.Time is a value, not a group of fields: its zero value is a
+		// time that was never set.
 		if v.Kind() == reflect.Struct {
+			if t, ok := arg.(time.Time); ok && t.IsZero() {
+				return fmt.Errorf("value is required (zero time)")
+			}
 			return nil
 		}
 

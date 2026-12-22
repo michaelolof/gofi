@@ -27,22 +27,53 @@ type jsonEncoder struct {
 	buf     *bytes.Buffer
 	path    requestPath
 	scratch []byte // reordering space for map entries
+	depth   int    // arrays, objects, pointers and interfaces entered
 }
+
+// maxJSONEncodeDepth bounds how deeply a response value may nest, counting
+// each array, object, pointer and interface. A value that contains itself
+// would otherwise recurse until the stack overflows, which ends the process.
+const maxJSONEncodeDepth = 1000
 
 func (e *jsonEncoder) fail(rule string, err error) error {
 	return newErrReport(ResponseErr, schemaBody, e.path.String(), rule, err)
 }
 
-func (e *jsonEncoder) encode(val reflect.Value, rules *RuleDef) error {
-	if rules != nil && rules.defStr != "" && val.IsValid() && (isEmptyJSONValue(val) || isZeroTimeValue(val)) {
-		// Encode the default without writing it into the caller's value,
-		// which may be shared with other requests.
+// enter counts one level of nesting; the caller undoes it when the level is
+// written. An error ends encoding, so it needs no undoing.
+func (e *jsonEncoder) enter() error {
+	e.depth++
+	if e.depth > maxJSONEncodeDepth {
+		return e.tooDeep()
+	}
+	return nil
+}
+
+func (e *jsonEncoder) tooDeep() error {
+	return e.fail("depth", fmt.Errorf("value nests more than %d levels deep; it may contain itself", maxJSONEncodeDepth))
+}
+
+// withDefault returns rules' default in place of an empty val. The default
+// is encoded without being written into the caller's value, which may be
+// shared with other requests. Callers check rules.defStr first.
+func withDefault(val reflect.Value, rules *RuleDef) reflect.Value {
+	if val.IsValid() && (isEmptyJSONValue(val) || isZeroTimeValue(val)) {
 		if def := rules.defaultValue(val.Type()); def.IsValid() {
-			val = def
+			return def
 		}
 	}
+	return val
+}
 
-	if rules != nil && len(rules.rules) > 0 {
+// encode writes val. Its rules run unless checked says they ran already, as
+// they have for what a pointer or interface holds: the rules check the
+// value it points to.
+func (e *jsonEncoder) encode(val reflect.Value, rules *RuleDef, checked bool) error {
+	if rules != nil && rules.defStr != "" {
+		val = withDefault(val, rules)
+	}
+
+	if !checked && rules != nil && len(rules.rules) > 0 {
 		var v any
 		if val.IsValid() && val.CanInterface() {
 			v = val.Interface()
@@ -107,18 +138,31 @@ func (e *jsonEncoder) encode(val reflect.Value, rules *RuleDef) error {
 					return nil
 				}
 			}
-			raw, err := val.Interface().(json.Marshaler).MarshalJSON()
-			if err != nil {
-				return e.fail("typeMismatch", err)
-			}
-			// Marshaler output is spliced into the document, so it must be one
-			// complete JSON value; anything else could add or end fields.
-			if !json.Valid(raw) {
-				return e.fail("typeMismatch", fmt.Errorf("MarshalJSON for %s returned invalid JSON", val.Type()))
-			}
-			e.buf.Write(raw)
-			return nil
+			return e.writeMarshaler(val.Interface().(json.Marshaler), t)
 		}
+	}
+	// The schema knows whether a field's own type has MarshalJSON on its
+	// pointer. What a pointer field points to was covered by the pointer's
+	// methods. Values in an any, or without a schema, are looked up.
+	var ptrMarshaler bool
+	if rules == nil || rules.kind == reflect.Interface {
+		ptrMarshaler = usesPointerMarshaler(t)
+	} else {
+		// ptrMarshaler is rare, so the type comparison seldom runs.
+		ptrMarshaler = rules.ptrMarshaler && rules.typ == t
+	}
+	if ptrMarshaler && val.CanInterface() {
+		// MarshalJSON is declared on *t: call it through the value's
+		// address, or a copy's when the value has none, as encoding/json/v2
+		// does.
+		var p reflect.Value
+		if val.CanAddr() {
+			p = val.Addr()
+		} else {
+			p = reflect.New(t)
+			p.Elem().Set(val)
+		}
+		return e.writeMarshaler(p.Interface().(json.Marshaler), t)
 	}
 	if k := t.Kind(); (k == reflect.Slice || k == reflect.Array) && t.Elem().Kind() == reflect.Uint8 && jsonTypeInfoFor(t).byteSlice && !hasItemSpec(rules) {
 		if k == reflect.Slice && val.IsNil() {
@@ -138,7 +182,13 @@ func (e *jsonEncoder) encode(val reflect.Value, rules *RuleDef) error {
 
 	switch val.Kind() {
 	case reflect.Interface, reflect.Pointer:
-		return e.encode(val.Elem(), rules)
+		if err := e.enter(); err != nil {
+			return err
+		}
+		if err := e.encode(val.Elem(), rules, true); err != nil {
+			return err
+		}
+		e.depth--
 	case reflect.String:
 		e.writeString(val.String())
 	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
@@ -177,6 +227,38 @@ func (e *jsonEncoder) encode(val reflect.Value, rules *RuleDef) error {
 	return nil
 }
 
+// writeMarshaler splices m's output, for a value of type t, into the document.
+func (e *jsonEncoder) writeMarshaler(m json.Marshaler, t reflect.Type) error {
+	raw, err := m.MarshalJSON()
+	if err != nil {
+		return e.fail("typeMismatch", err)
+	}
+	// Marshaler output is spliced into the document, so it must be one
+	// complete JSON value; anything else could add or end fields.
+	if !json.Valid(raw) {
+		return e.fail("typeMismatch", fmt.Errorf("MarshalJSON for %s returned invalid JSON", t))
+	}
+	e.buf.Write(raw)
+	return nil
+}
+
+// usesPointerMarshaler reports whether values of t, a type the schema
+// doesn't name, are written by a MarshalJSON declared on *t. Of the types
+// without a name, only a struct has methods, promoted from the fields it
+// embeds, so the others need no lookup.
+func usesPointerMarshaler(t reflect.Type) bool {
+	return (t.PkgPath() != "" || t.Kind() == reflect.Struct) && jsonTypeInfoFor(t).ptrMarshaler
+}
+
+// hasPointerMarshaler reports whether t declares MarshalJSON on *t only.
+func hasPointerMarshaler(t reflect.Type) bool {
+	switch t.Kind() {
+	case reflect.Pointer, reflect.Interface:
+		return false
+	}
+	return !t.Implements(jsonMarshalerType) && reflect.PointerTo(t).Implements(jsonMarshalerType)
+}
+
 // hasItemSpec reports whether the items of a list are written through a spec.
 func hasItemSpec(rules *RuleDef) bool {
 	return rules != nil && rules.item != nil && rules.item.spec != nil
@@ -200,7 +282,7 @@ func (e *jsonEncoder) encodeSpec(val reflect.Value, rules *RuleDef) error {
 	if err != nil {
 		return e.fail("typeMismatch", err)
 	}
-	return e.encode(reflect.ValueOf(encoded), rules.spec.wire)
+	return e.encode(reflect.ValueOf(encoded), rules.spec.wire, false)
 }
 
 func (e *jsonEncoder) encodeArray(val reflect.Value, rules *RuleDef) error {
@@ -208,18 +290,22 @@ func (e *jsonEncoder) encodeArray(val reflect.Value, rules *RuleDef) error {
 	if rules != nil {
 		item = rules.item
 	}
+	if err := e.enter(); err != nil {
+		return err
+	}
 	e.buf.WriteByte('[')
 	for i, n := 0, val.Len(); i < n; i++ {
 		if i > 0 {
 			e.buf.WriteByte(',')
 		}
 		e.path.pushIndex(i)
-		if err := e.encode(val.Index(i), item); err != nil {
+		if err := e.encode(val.Index(i), item, false); err != nil {
 			return err
 		}
 		e.path.pop()
 	}
 	e.buf.WriteByte(']')
+	e.depth--
 	return nil
 }
 
@@ -271,6 +357,9 @@ func (e *jsonEncoder) encodeMap(val reflect.Value, rules *RuleDef) error {
 	if rules != nil {
 		item = rules.additionalProperties
 	}
+	if err := e.enter(); err != nil {
+		return err
+	}
 
 	var small [8]mapEntry
 	entries := small[:0]
@@ -290,7 +379,7 @@ func (e *jsonEncoder) encodeMap(val reflect.Value, rules *RuleDef) error {
 		e.writeString(key)
 		e.buf.WriteByte(':')
 		e.path.pushField(key)
-		if err := e.encode(v, item); err != nil {
+		if err := e.encode(v, item, false); err != nil {
 			return err
 		}
 		e.path.pop()
@@ -313,10 +402,14 @@ func (e *jsonEncoder) encodeMap(val reflect.Value, rules *RuleDef) error {
 		e.buf.Write(e.scratch[en.from:en.to])
 	}
 	e.buf.WriteByte('}')
+	e.depth--
 	return nil
 }
 
 func (e *jsonEncoder) encodeStruct(val reflect.Value, rules *RuleDef) error {
+	if err := e.enter(); err != nil {
+		return err
+	}
 	e.buf.WriteByte('{')
 	first := true
 	if rules != nil && len(rules.orderedProps) > 0 {
@@ -355,7 +448,7 @@ func (e *jsonEncoder) encodeStruct(val reflect.Value, rules *RuleDef) error {
 				e.buf.WriteByte(':')
 			}
 			e.path.pushField(f.field)
-			if err := e.encode(fv, f); err != nil {
+			if err := e.encode(fv, f, false); err != nil {
 				return err
 			}
 			e.path.pop()
@@ -376,13 +469,14 @@ func (e *jsonEncoder) encodeStruct(val reflect.Value, rules *RuleDef) error {
 			first = false
 			e.buf.Write(f.key)
 			e.path.pushField(f.name)
-			if err := e.encode(fv, nil); err != nil {
+			if err := e.encode(fv, nil, false); err != nil {
 				return err
 			}
 			e.path.pop()
 		}
 	}
 	e.buf.WriteByte('}')
+	e.depth--
 	return nil
 }
 
@@ -454,9 +548,10 @@ func byteFieldBytes(v reflect.Value) []byte {
 
 // jsonTypeInfo caches what the encoder needs to know about a type.
 type jsonTypeInfo struct {
-	marshaler bool
-	byteSlice bool                  // []byte or [N]byte, base64-encoded
-	fields    []jsonSchemalessField // for structs encoded without schema rules
+	marshaler    bool
+	ptrMarshaler bool                  // MarshalJSON declared on *t only
+	byteSlice    bool                  // []byte or [N]byte, base64-encoded
+	fields       []jsonSchemalessField // for structs encoded without schema rules
 }
 
 type jsonSchemalessField struct {
@@ -481,8 +576,9 @@ func jsonTypeInfoFor(t reflect.Type) *jsonTypeInfo {
 		return v.(*jsonTypeInfo)
 	}
 	info := &jsonTypeInfo{
-		marshaler: t.Implements(jsonMarshalerType),
-		byteSlice: utils.IsByteSlice(t),
+		marshaler:    t.Implements(jsonMarshalerType),
+		ptrMarshaler: hasPointerMarshaler(t),
+		byteSlice:    utils.IsByteSlice(t),
 	}
 	if t.Kind() == reflect.Struct {
 		for _, f := range reflect.VisibleFields(t) {

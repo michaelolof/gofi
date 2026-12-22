@@ -195,6 +195,13 @@ fluid.StringSchema().
 | External docs | `.WithExternalDocs(ExternalDocsObject)` | Any |
 | XML hints | `.WithXML(XMLObject)` | Any |
 
+`WithExclusiveMinimum` and `WithExclusiveMaximum` take the bound, as OpenAPI 3.1
+does, and are written in the OpenAPI 3.0.3 form, the version Gofi writes: a
+boolean beside `minimum` or `maximum`. `WithExclusiveMinimum(fluid.FloatPtr(0))` is
+written as `"minimum": 0, "exclusiveMinimum": true`. With `WithMinimum` set as
+well, the stricter bound is written, and likewise for the maximum. Decoding a
+`SchemaObject` reads either form.
+
 ### Pointer Helpers
 
 Since OpenAPI optional numeric fields use `*float64` and `*int`, `fluid`
@@ -399,15 +406,16 @@ Define reusable response structures:
 notFound := fluid.JSONResponse("Resource not found",
     fluid.RefSchema("#/components/schemas/Error"))
 
-// Multi-content response
+// Multi-content response: WithContent replaces the whole map, so call it
+// first and add JSON after it.
 response := fluid.ResponseObject{Description: "OK"}.
-    WithJSONContent(fluid.StringSchema()).
     WithContent(map[string]fluid.MediaTypeObject{
         "text/html": {Schema: fluid.Ptr(fluid.StringSchema())},
-    })
+    }).
+    WithJSONContent(fluid.StringSchema())
 
-// With headers
-response.WithHeaders(map[string]fluid.HeaderObject{
+// With headers. Builders return a copy, so keep the result.
+response = response.WithHeaders(map[string]fluid.HeaderObject{
     "X-Rate-Limit": {
         Schema:      fluid.Ptr(fluid.IntegerSchema()),
         Description: "Requests remaining",

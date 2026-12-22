@@ -18,9 +18,12 @@ import (
 // The cache stores only complete, buffered 200 responses that the handler
 // returned without error. It bypasses responses that set cookies, carry a
 // Cache-Control of private, no-store or no-cache, declare "Vary: *", or are
-// streamed. Replays restore the stored Content-Type and a fixed set of safe
-// end-to-end headers (Cache-Control, Content-Encoding, Content-Language,
-// ETag, Expires, Last-Modified, Vary).
+// streamed. Cache-Control and Vary are read from every value of the header,
+// whether set on the native response or still pending in c.Writer(), so a
+// private directive or a Vary token set in either place is honoured. Replays
+// restore the stored Content-Type and a fixed set of safe end-to-end headers
+// (Cache-Control, Content-Encoding, Content-Language, ETag, Expires,
+// Last-Modified, Vary).
 type CacheConfig struct {
 	// Expiration is the time that the cached response will live
 	// Optional. Default: 1 * time.Minute
@@ -32,7 +35,8 @@ type CacheConfig struct {
 	CacheHeader bool
 
 	// KeyGenerator creates a unique key per request
-	// Optional. Default: method + host + path + raw query
+	// Optional. Default: method + scheme + host + path + raw query, with the
+	// scheme and host from gofi.Scheme and gofi.Host
 	KeyGenerator func(c gofi.Context) string
 
 	// Methods allowed to be cached (comma separated string)
@@ -61,7 +65,8 @@ type CacheConfig struct {
 
 	// CoalesceWait lets concurrent misses for the same key wait up to this
 	// long for the request already filling it, instead of all running the
-	// handler.
+	// handler. A waiter whose c.Context() ends first (for example under
+	// ContextTimeout) returns the context's error.
 	// Optional. Default: 0 (no coalescing)
 	CoalesceWait time.Duration
 
@@ -71,13 +76,16 @@ type CacheConfig struct {
 	MaxWaiters int
 }
 
-// defaultKeyGenerator partitions entries by method, Host and path, and keeps
-// the raw query string. The query is not reordered: handlers that read the
-// first of repeated parameters treat "x=1&x=2" and "x=2&x=1" differently.
-// The Host header is a namespace, not a trusted tenant identity.
+// defaultKeyGenerator partitions entries by method, scheme, host and path,
+// and keeps the raw query string. The scheme and host are the ones
+// gofi.Scheme and gofi.Host resolve, so http and https responses, and hosts
+// forwarded by a trusted proxy, get separate entries. The query is not
+// reordered: handlers that read the first of repeated parameters treat
+// "x=1&x=2" and "x=2&x=1" differently. The host is a namespace, not a trusted
+// tenant identity.
 func defaultKeyGenerator(c gofi.Context) string {
 	fctx := c.Request().Context()
-	key := c.Method() + " " + string(fctx.Host()) + c.Path()
+	key := c.Method() + " " + gofi.Scheme(c) + "://" + gofi.Host(c) + c.Path()
 	if q := fctx.QueryArgs().QueryString(); len(q) > 0 {
 		key += "?" + string(q)
 	}
@@ -99,6 +107,10 @@ var CacheConfigDefault = CacheConfig{
 var replayedHeaders = []string{
 	"Cache-Control", "Content-Encoding", "Content-Language", "ETag", "Expires", "Last-Modified", "Vary",
 }
+
+// singleValueHeaders are replayed headers whose value is one item, not a
+// comma-separated list, so their values cannot be joined.
+var singleValueHeaders = map[string]bool{"ETag": true, "Expires": true, "Last-Modified": true}
 
 // maxVaryHeaders bounds how many request headers one response may vary on.
 const maxVaryHeaders = 8
@@ -239,11 +251,16 @@ func newCache(cfg CacheConfig) gofi.MiddlewareFunc {
 				p.waiters++
 				mu.Unlock()
 				timer := time.NewTimer(cfg.CoalesceWait)
+				ctx := c.Context()
 				select {
 				case <-p.done:
 				case <-timer.C:
+				case <-ctx.Done():
 				}
 				timer.Stop()
+				if err := ctx.Err(); err != nil {
+					return err
+				}
 				entry, found = lookup()
 			} else if !ok {
 				fill = &pendingFill{done: make(chan struct{})}
@@ -306,7 +323,13 @@ func newCache(cfg CacheConfig) gofi.MiddlewareFunc {
 		var headers []cachedHeader
 		size := int64(len(body) + len(contentType) + len(baseKey))
 		for _, name := range replayedHeaders {
-			if v := effectiveHeader(c, fctx, name); v != "" {
+			var v string
+			if singleValueHeaders[name] {
+				v = firstHeader(c, fctx, name)
+			} else {
+				v = effectiveHeader(c, fctx, name)
+			}
+			if v != "" {
 				headers = append(headers, cachedHeader{name: name, value: v})
 				size += int64(len(name) + len(v))
 			}
@@ -370,9 +393,27 @@ func newCache(cfg CacheConfig) gofi.MiddlewareFunc {
 	}
 }
 
-// effectiveHeader reads a response header from the native response or, if
-// absent there, from headers still pending in the Writer() adapter.
+// effectiveHeader returns every value of a list-valued response header,
+// joined with ", ": the values on the native response and those in the
+// Writer() view, which may still be pending. A view value equal to a native
+// one is counted once, because the view starts as a copy of the native
+// headers and is later written back into them.
 func effectiveHeader(c gofi.Context, fctx *fasthttp.RequestCtx, name string) string {
+	var values []string
+	for _, v := range fctx.Response.Header.PeekAll(name) {
+		values = append(values, string(v))
+	}
+	for _, v := range c.Writer().Header().Values(name) {
+		if !slices.Contains(values, v) {
+			values = append(values, v)
+		}
+	}
+	return strings.Join(values, ", ")
+}
+
+// firstHeader reads a single-valued response header from the native response
+// or, if absent there, from headers still pending in the Writer() view.
+func firstHeader(c gofi.Context, fctx *fasthttp.RequestCtx, name string) string {
 	if v := fctx.Response.Header.Peek(name); len(v) > 0 {
 		return string(v)
 	}

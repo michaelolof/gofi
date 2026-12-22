@@ -14,6 +14,7 @@ import (
 	fasthttpws "github.com/fasthttp/websocket"
 	"github.com/michaelolof/gofi"
 	gofiws "github.com/michaelolof/gofi/websocket"
+	"github.com/valyala/fasthttp"
 )
 
 func freeAddr(t *testing.T) string {
@@ -729,5 +730,333 @@ func TestDefineWebSocketPublicAPI(t *testing.T) {
 	}
 	if string(msg) != "gamma:hello" {
 		t.Fatalf("expected gamma:hello, got %s", string(msg))
+	}
+}
+
+type principalKey struct{}
+
+// API-05: the session keeps the values auth middleware put on the request
+// context, while its lifetime follows the server, not the upgrade request.
+func TestWebSocketSessionContextKeepsRequestValues(t *testing.T) {
+	mux := gofi.NewRouter()
+	mux.Use(func(c gofi.Context) error {
+		if err := gofi.SetRequestContext(c, context.WithValue(c.Context(), principalKey{}, "alice")); err != nil {
+			return err
+		}
+		return c.Next()
+	})
+	principal := func(ctx context.Context) string {
+		v, _ := ctx.Value(principalKey{}).(string)
+		if ctx.Err() != nil {
+			return "cancelled"
+		}
+		return v
+	}
+	mux.Get("/session", gofiws.DefineWebSocket(gofiws.WebSocketOptions{
+		Handler: func(s *gofiws.Session) error {
+			return s.WriteMessage(gofiws.TextMessage, []byte(principal(s.Context().Context())))
+		},
+	}))
+	mux.Get("/conn", gofi.RouteOptions{Handler: gofiws.NewWithContext(func(c gofi.Context, conn *gofiws.Conn) error {
+		return conn.WriteMessage(gofiws.TextMessage, []byte(principal(c.Context())))
+	})})
+
+	addr := freeAddr(t)
+	go func() { _ = mux.Listen(addr) }()
+	time.Sleep(120 * time.Millisecond)
+	defer func() { _ = mux.Shutdown() }()
+
+	for _, path := range []string{"/session", "/conn"} {
+		conn, _, err := fasthttpws.DefaultDialer.Dial("ws://"+addr+path, nil)
+		if err != nil {
+			t.Fatalf("%s: dial failed: %v", path, err)
+		}
+		_, msg, err := conn.ReadMessage()
+		_ = conn.Close()
+		if err != nil {
+			t.Fatalf("%s: read failed: %v", path, err)
+		}
+		if string(msg) != "alice" {
+			t.Fatalf("%s: session context principal = %q, want alice", path, msg)
+		}
+	}
+}
+
+// API-06: every refusal before the upgrade is reported to OnUpgradeError, so
+// attempts always equal successes plus errors.
+func TestWebSocketUpgradeErrorHookOnRejections(t *testing.T) {
+	type handshakeSchema struct {
+		Request struct {
+			Header struct {
+				Token string `json:"x-token" validate:"required"`
+			}
+		}
+	}
+	var attempts, failures atomic.Int64
+	hooks := gofiws.Hooks{
+		OnUpgradeAttempt: func(gofi.Context) { attempts.Add(1) },
+		OnUpgradeError:   func(gofi.Context, error) { failures.Add(1) },
+	}
+	upgrade := map[string]string{
+		"Connection":            "Upgrade",
+		"Upgrade":               "websocket",
+		"Sec-WebSocket-Version": "13",
+		"Sec-WebSocket-Key":     "dGhlIHNhbXBsZSBub25jZQ==",
+	}
+
+	drained := gofiws.NewSessionRegistry()
+	if err := drained.DrainContext(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	mux := gofi.NewRouter()
+	mux.Get("/plain", gofiws.DefineWebSocket(gofiws.WebSocketOptions{
+		Runtime: gofiws.RuntimeOptions{Hooks: hooks},
+	}))
+	mux.Get("/draining", gofiws.DefineWebSocket(gofiws.WebSocketOptions{
+		Runtime: gofiws.RuntimeOptions{Hooks: hooks, Registry: drained},
+	}))
+	mux.Get("/validated", gofiws.DefineWebSocket(gofiws.WebSocketOptions{
+		Schema:  &handshakeSchema{},
+		Runtime: gofiws.RuntimeOptions{Hooks: hooks},
+	}))
+
+	cases := []struct {
+		path    string
+		headers map[string]string
+		status  int
+	}{
+		{"/plain", nil, http.StatusUpgradeRequired},
+		{"/draining", nil, http.StatusServiceUnavailable},
+		{"/validated", upgrade, http.StatusBadRequest},
+	}
+	for i, tc := range cases {
+		resp, err := mux.Test(gofi.TestOptions{Method: "GET", Path: tc.path, Headers: tc.headers})
+		if err != nil {
+			t.Fatalf("%s: %v", tc.path, err)
+		}
+		if resp.StatusCode != tc.status {
+			t.Fatalf("%s: status %d, want %d", tc.path, resp.StatusCode, tc.status)
+		}
+		if got := failures.Load(); got != int64(i+1) {
+			t.Fatalf("%s: OnUpgradeError called %d times after %d refusals", tc.path, got, i+1)
+		}
+	}
+	if attempts.Load() != failures.Load() {
+		t.Fatalf("attempts %d != errors %d", attempts.Load(), failures.Load())
+	}
+}
+
+// API-06: a handshake mode the package does not define, or a negative
+// runtime limit, is a registration-time mistake.
+func TestDefineWebSocketRejectsInvalidOptions(t *testing.T) {
+	type schema struct {
+		Request struct {
+			Header struct {
+				Token string `json:"x-token"`
+			}
+		}
+	}
+	cases := map[string]gofiws.WebSocketOptions{
+		"unknown mode":                {Schema: &schema{}, Handshake: gofiws.HandshakePolicy{Mode: "strict"}},
+		"unknown mode without schema": {Handshake: gofiws.HandshakePolicy{Mode: "Auto"}},
+		"negative MaxMessageBytes":    {Runtime: gofiws.RuntimeOptions{MaxMessageBytes: -1}},
+		"negative ReadTimeout":        {Runtime: gofiws.RuntimeOptions{ReadTimeout: -time.Second}},
+		"negative WriteTimeout":       {Runtime: gofiws.RuntimeOptions{WriteTimeout: -time.Second}},
+		"two origin checks": {Runtime: gofiws.RuntimeOptions{
+			Upgrader:    &gofiws.Config{CheckOrigin: func(*fasthttp.RequestCtx) bool { return true }},
+			CheckOrigin: gofiws.SameOrigin,
+		}},
+	}
+	for name, opts := range cases {
+		t.Run(name, func(t *testing.T) {
+			defer func() {
+				if recover() == nil {
+					t.Fatal("DefineWebSocket accepted invalid options")
+				}
+			}()
+			gofiws.DefineWebSocket(opts)
+		})
+	}
+	t.Run("negative Options limit", func(t *testing.T) {
+		defer func() {
+			if recover() == nil {
+				t.Fatal("NewWithSessionAndOptions accepted a negative MaxMessageBytes")
+			}
+		}()
+		gofiws.NewWithSessionAndOptions(func(*gofiws.Session) error { return nil }, gofiws.Options{MaxMessageBytes: -1})
+	})
+}
+
+// SEC-11: SameOrigin compares the Origin against the scheme and host that a
+// TrustPolicy resolved, so a route behind a TLS-terminating proxy that
+// rewrites Host still accepts its own pages and refuses others.
+func TestWebSocketSameOriginBehindProxy(t *testing.T) {
+	trust, err := gofi.TrustPolicy(gofi.TrustOptions{TrustedProxies: []string{"127.0.0.1"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mux := gofi.NewRouter()
+	mux.Use(trust)
+	handler := func(s *gofiws.Session) error { return s.WriteMessage(gofiws.TextMessage, []byte("ok")) }
+	mux.Get("/default", gofiws.DefineWebSocket(gofiws.WebSocketOptions{Handler: handler}))
+	mux.Get("/same", gofiws.DefineWebSocket(gofiws.WebSocketOptions{
+		Runtime: gofiws.RuntimeOptions{CheckOrigin: gofiws.SameOrigin},
+		Handler: handler,
+	}))
+
+	addr := freeAddr(t)
+	go func() { _ = mux.Listen(addr) }()
+	time.Sleep(120 * time.Millisecond)
+	defer func() { _ = mux.Shutdown() }()
+
+	proxied := func(origin string) http.Header {
+		h := http.Header{}
+		h.Set("X-Forwarded-Proto", "https")
+		h.Set("X-Forwarded-Host", "app.example")
+		h.Set("Origin", origin)
+		return h
+	}
+	status := func(path string, h http.Header) int {
+		conn, resp, err := fasthttpws.DefaultDialer.Dial("ws://"+addr+path, h)
+		if err == nil {
+			_ = conn.Close()
+			return http.StatusSwitchingProtocols
+		}
+		if resp == nil {
+			t.Fatalf("%s: dial failed without a response: %v", path, err)
+		}
+		return resp.StatusCode
+	}
+
+	if got := status("/default", proxied("https://app.example")); got != http.StatusForbidden {
+		t.Fatalf("default origin check behind a proxy: %d, want 403 (it compares the raw Host)", got)
+	}
+	for _, origin := range []string{"https://app.example", "HTTPS://App.Example:443"} {
+		if got := status("/same", proxied(origin)); got != http.StatusSwitchingProtocols {
+			t.Fatalf("SameOrigin refused its own origin %q: %d", origin, got)
+		}
+	}
+	for _, origin := range []string{"https://evil.example", "http://app.example", "https://app.example:8443", "null", "https://user@app.example"} {
+		if got := status("/same", proxied(origin)); got != http.StatusForbidden {
+			t.Fatalf("SameOrigin accepted %q: %d", origin, got)
+		}
+	}
+	if got := status("/same", http.Header{}); got != http.StatusSwitchingProtocols {
+		t.Fatalf("SameOrigin refused a request without Origin: %d", got)
+	}
+}
+
+// countingNote counts how often it is decoded from JSON.
+type countingNote struct {
+	Text string `json:"text"`
+}
+
+var noteDecodes atomic.Int64
+
+func (n *countingNote) UnmarshalJSON(b []byte) error {
+	noteDecodes.Add(1)
+	type plain countingNote
+	return json.Unmarshal(b, (*plain)(n))
+}
+
+type auditBase struct {
+	Room string `json:"room" validate:"required"`
+}
+
+type joinWithBase struct {
+	auditBase
+	Nick   string `json:"nick"`
+	secret string `validate:"required"`
+}
+
+// API-06: message contracts unwrap envelopes for variants with no required
+// fields, decode a payload once, skip unexported fields and validate the
+// fields promoted from embedded structs.
+func TestWebSocketContractDecoding(t *testing.T) {
+	type note struct {
+		Text string `json:"text"`
+	}
+	type socketSchema struct {
+		WebSocket gofi.WebSocketSchema
+	}
+	family := func(variants ...gofi.WebSocketMessage) *socketSchema {
+		return &socketSchema{WebSocket: gofi.WebSocketSchema{Inbound: gofi.WebSocketMessageFamily{Variants: variants}}}
+	}
+
+	mux := gofi.NewRouter()
+	mux.Get("/note", gofiws.DefineWebSocket(gofiws.WebSocketOptions{
+		Schema: family(gofi.WebSocketMessage{Type: "note", Schema: note{}}),
+		Handler: func(s *gofiws.Session) error {
+			var in note
+			if err := s.ReadJSON(&in); err != nil {
+				return s.WriteMessage(gofiws.TextMessage, []byte("error: "+err.Error()))
+			}
+			return s.WriteMessage(gofiws.TextMessage, []byte(in.Text))
+		},
+	}))
+	mux.Get("/counted", gofiws.DefineWebSocket(gofiws.WebSocketOptions{
+		Schema: family(gofi.WebSocketMessage{Type: "note", Schema: countingNote{}}),
+		Handler: func(s *gofiws.Session) error {
+			var in countingNote
+			if err := s.ReadJSON(&in); err != nil {
+				return s.WriteMessage(gofiws.TextMessage, []byte("error: "+err.Error()))
+			}
+			return s.WriteMessage(gofiws.TextMessage, []byte(in.Text))
+		},
+	}))
+	mux.Get("/join", gofiws.DefineWebSocket(gofiws.WebSocketOptions{
+		Schema: family(gofi.WebSocketMessage{Type: "join", Schema: joinWithBase{}}),
+		Handler: func(s *gofiws.Session) error {
+			var in joinWithBase
+			if err := s.ReadJSON(&in); err != nil {
+				return s.WriteMessage(gofiws.TextMessage, []byte("error: "+err.Error()))
+			}
+			return s.WriteMessage(gofiws.TextMessage, []byte(in.Room+":"+in.Nick))
+		},
+	}))
+
+	addr := freeAddr(t)
+	go func() { _ = mux.Listen(addr) }()
+	time.Sleep(120 * time.Millisecond)
+	defer func() { _ = mux.Shutdown() }()
+
+	exchange := func(path, message string) string {
+		t.Helper()
+		conn, _, err := fasthttpws.DefaultDialer.Dial("ws://"+addr+path, nil)
+		if err != nil {
+			t.Fatalf("%s: dial failed: %v", path, err)
+		}
+		defer conn.Close()
+		_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		if err := conn.WriteMessage(fasthttpws.TextMessage, []byte(message)); err != nil {
+			t.Fatalf("%s: write failed: %v", path, err)
+		}
+		_, msg, err := conn.ReadMessage()
+		if err != nil {
+			t.Fatalf("%s: read failed (session ended?): %v", path, err)
+		}
+		return string(msg)
+	}
+
+	if got := exchange("/note", `{"type":"note","payload":{"text":"hi"}}`); got != "hi" {
+		t.Fatalf("envelope for an all-optional variant: got %q, want hi", got)
+	}
+	if got := exchange("/note", `{"text":"direct"}`); got != "direct" {
+		t.Fatalf("direct form: got %q", got)
+	}
+
+	noteDecodes.Store(0)
+	if got := exchange("/counted", `{"type":"note","payload":{"text":"once"}}`); got != "once" {
+		t.Fatalf("counted envelope: got %q", got)
+	}
+	if n := noteDecodes.Load(); n != 1 {
+		t.Fatalf("envelope payload decoded %d times, want 1", n)
+	}
+
+	if got := exchange("/join", `{"room":"lobby","nick":"mike"}`); got != "lobby:mike" {
+		t.Fatalf("embedded fields: got %q", got)
+	}
+	if got := exchange("/join", `{"nick":"mike"}`); !strings.Contains(got, "Room") {
+		t.Fatalf("missing promoted required field was accepted: %q", got)
 	}
 }

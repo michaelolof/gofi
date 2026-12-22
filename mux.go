@@ -10,6 +10,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path"
 	"reflect"
@@ -309,32 +310,26 @@ func (s *serveMux) dispatch(ctx *fasthttp.RequestCtx, st *dispatchState) {
 				if method != http.MethodGet {
 					code = http.StatusPermanentRedirect
 				}
-				redirectPath := path
-				if len(redirectPath) > 1 && redirectPath[len(redirectPath)-1] == '/' {
-					redirectPath = redirectPath[:len(redirectPath)-1]
-				} else {
-					redirectPath = redirectPath + "/"
+				if location, ok := trailingSlashRedirect(root, path, ctx.URI().QueryString()); ok {
+					// Run the global middleware chain with the redirect as its
+					// terminal handler, so global policy (authentication, CORS,
+					// logging) covers redirects as it covers 404 and 405.
+					c.setContextSettings(newContextOptions("", method), s.routeMeta, s.globalStore, s.opts)
+					allHandlers := make([]HandlerFunc, 0, len(s.middlewares)+1)
+					allHandlers = append(allHandlers, s.middlewares...)
+					allHandlers = append(allHandlers, func(c Context) error {
+						ctx.Response.Header.Set("Location", location)
+						ctx.SetStatusCode(code)
+						return nil
+					})
+					c.handlers = allHandlers
+					c.handlerIdx = -1
+					if err := c.Next(); err != nil {
+						s.renderError(err, c)
+					}
+					c.finishWriter()
+					return
 				}
-				if qs := ctx.URI().QueryString(); len(qs) > 0 {
-					redirectPath += "?" + b2s(qs)
-				}
-				// Run the global middleware chain with the redirect as its
-				// terminal handler, so global policy (authentication, CORS,
-				// logging) covers redirects as it covers 404 and 405.
-				c.setContextSettings(newContextOptions(path, method), s.routeMeta, s.globalStore, s.opts)
-				allHandlers := make([]HandlerFunc, 0, len(s.middlewares)+1)
-				allHandlers = append(allHandlers, s.middlewares...)
-				allHandlers = append(allHandlers, func(c Context) error {
-					ctx.Redirect(redirectPath, code)
-					return nil
-				})
-				c.handlers = allHandlers
-				c.handlerIdx = -1
-				if err := c.Next(); err != nil {
-					s.renderError(err, c)
-				}
-				c.finishWriter()
-				return
 			}
 		}
 
@@ -342,7 +337,7 @@ func (s *serveMux) dispatch(ctx *fasthttp.RequestCtx, st *dispatchState) {
 		// First check if the path is registered under another method (405).
 		if s.opts.methodNotAllowed {
 			if allow := s.allowedMethods(path, method); allow != "" {
-				c.setContextSettings(newContextOptions(path, method), s.routeMeta, s.globalStore, s.opts)
+				c.setContextSettings(newContextOptions("", method), s.routeMeta, s.globalStore, s.opts)
 				allHandlers := make([]HandlerFunc, 0, len(s.middlewares)+1)
 				allHandlers = append(allHandlers, s.middlewares...)
 				allHandlers = append(allHandlers, func(c Context) error {
@@ -369,7 +364,7 @@ func (s *serveMux) dispatch(ctx *fasthttp.RequestCtx, st *dispatchState) {
 	// 405 check: is this path registered under a different method?
 	if s.opts.methodNotAllowed {
 		if allow := s.allowedMethods(path, method); allow != "" {
-			c.setContextSettings(newContextOptions(path, method), s.routeMeta, s.globalStore, s.opts)
+			c.setContextSettings(newContextOptions("", method), s.routeMeta, s.globalStore, s.opts)
 			allHandlers := make([]HandlerFunc, 0, len(s.middlewares)+1)
 			allHandlers = append(allHandlers, s.middlewares...)
 			allHandlers = append(allHandlers, func(c Context) error {
@@ -387,6 +382,31 @@ func (s *serveMux) dispatch(ctx *fasthttp.RequestCtx, st *dispatchState) {
 	}
 
 	s.runNotFound(c, path, method)
+}
+
+// trailingSlashRedirect returns the Location for a trailing-slash redirect
+// from path: the path with its trailing slash added or removed, escaped, and
+// the request's query. It is relative, so the client keeps the scheme and
+// host it used, including behind a proxy. There is none unless the target is
+// a route: a parameter's parent can suggest a slash it has no route for.
+func trailingSlashRedirect(root *node, path string, query []byte) (string, bool) {
+	target := path + "/"
+	if len(path) > 1 && path[len(path)-1] == '/' {
+		target = path[:len(path)-1]
+	}
+	if data, _ := root.getValue(target, nil); data == nil {
+		return "", false
+	}
+	location := (&url.URL{Path: target}).EscapedPath()
+	// "//host" would be read as another host. fasthttp collapses repeated
+	// slashes in paths, so this only guards servers that disable that.
+	if strings.HasPrefix(location, "//") {
+		return "", false
+	}
+	if len(query) > 0 {
+		location += "?" + string(query)
+	}
+	return location, true
 }
 
 // renderError records err as the request's outcome and runs the error handler.
@@ -502,7 +522,7 @@ func (s *serveMux) allowedMethods(path, requestedMethod string) string {
 // runNotFound runs the global middleware chain terminated by a 404 handler.
 // This ensures middleware (e.g. CORS) always executes even when no route is matched.
 func (s *serveMux) runNotFound(c *context, path, method string) {
-	c.setContextSettings(newContextOptions(path, method), s.routeMeta, s.globalStore, s.opts)
+	c.setContextSettings(newContextOptions("", method), s.routeMeta, s.globalStore, s.opts)
 
 	allHandlers := make([]HandlerFunc, 0, len(s.middlewares)+1)
 	allHandlers = append(allHandlers, s.middlewares...)
@@ -804,9 +824,14 @@ func (s *serveMux) Test(opts TestOptions) (resp *InjectResponse, err error) {
 				writeInternalServerError(&fctx)
 			}
 			s.emitRequestEvent(&fctx, &st)
+			// The response is read while the request is still live: reading a
+			// streamed body runs its producer to the end, and the request
+			// context lasts until the producer returns, as when serving.
+			resp = testResponse(&fctx)
 			if st.ctx != nil {
-				st.ctx.cancelContext()
-				if !st.panicked && !fctx.Hijacked() {
+				if st.panicked || fctx.Hijacked() {
+					st.ctx.cancelContext()
+				} else {
 					s.releaseContext(st.ctx)
 				}
 			}
@@ -814,18 +839,22 @@ func (s *serveMux) Test(opts TestOptions) (resp *InjectResponse, err error) {
 		s.dispatch(&fctx, &st)
 	}()
 
+	return resp, err
+}
+
+// testResponse copies the response Test returns, reading a streamed body to
+// its end.
+func testResponse(fctx *fasthttp.RequestCtx) *InjectResponse {
+	body := fctx.Response.Body()
 	headerMap := make(http.Header)
 	for key, val := range fctx.Response.Header.All() {
 		headerMap.Add(string(key), string(val))
 	}
-
-	resp = &InjectResponse{
+	return &InjectResponse{
 		StatusCode: fctx.Response.StatusCode(),
 		HeaderMap:  headerMap,
-		Body:       fctx.Response.Body(),
+		Body:       body,
 	}
-
-	return resp, err
 }
 
 type InjectOptions struct {
@@ -905,7 +934,16 @@ func (s *serveMux) Inject(opts InjectOptions) (resp *InjectResponse, err error) 
 	}
 
 	c := s.acquireContext(&fctx)
-	defer s.releaseContext(c)
+	panicked := false
+	defer func() {
+		// A panicking context may be inconsistent and is not reused, as in
+		// live dispatch.
+		if panicked {
+			c.cancelContext()
+		} else {
+			s.releaseContext(c)
+		}
+	}()
 
 	// Set path params
 	for name, value := range opts.Paths {
@@ -933,22 +971,37 @@ func (s *serveMux) Inject(opts InjectOptions) (resp *InjectResponse, err error) 
 	c.handlers = allHandlers
 	c.handlerIdx = -1
 
-	// Execute handler chain with explicit panic recovery
+	// Execute handler chain with explicit panic recovery. A panic is
+	// rendered by the error handler; if that panics as well, the response
+	// is the generic 500 live dispatch sends.
+	generic := false
 	func() {
 		defer func() {
 			if r := recover(); r != nil {
+				panicked = true
 				err = NewHTTPError(500, fmt.Sprintf("panic recovered in Inject: %v", r))
-				s.opts.errHandler(err, c)
+				func() {
+					defer func() {
+						if r := recover(); r != nil {
+							logRecoveredPanic("Inject error handler", r)
+							writeInternalServerError(&fctx)
+							generic = true
+						}
+					}()
+					s.renderError(err, c)
+				}()
 			}
 		}()
 		if handlerErr := c.Next(); handlerErr != nil {
-			s.opts.errHandler(handlerErr, c)
+			s.renderError(handlerErr, c)
 		}
 	}()
 
 	// Write adapter headers back exactly as live dispatch does, then build
 	// the InjectResponse from the native response.
-	c.finishWriter()
+	if !generic {
+		c.finishWriter()
+	}
 	respHeaders := make(http.Header)
 	for key, value := range fctx.Response.Header.All() {
 		respHeaders.Add(string(key), string(value))
@@ -1054,14 +1107,14 @@ func newRouter() *serveMux {
 
 func (s *serveMux) Configure(config Config) {
 	s.lifecycle.mustBeOpen("Configure")
+	if config.BodyLimit < 0 || config.ReadTimeout < 0 || config.WriteTimeout < 0 || config.IdleTimeout < 0 || config.MaxConnections < 0 || config.MaxConnsPerIP < 0 {
+		panic("gofi: Config body limit, timeouts and connection limits must not be negative")
+	}
 	if config.BodyLimit > 0 {
 		s.opts.bodyLimit = config.BodyLimit
 	}
 	if config.MethodNotAllowed != nil {
 		s.opts.methodNotAllowed = *config.MethodNotAllowed
-	}
-	if config.ReadTimeout < 0 || config.WriteTimeout < 0 || config.IdleTimeout < 0 || config.MaxConnections < 0 || config.MaxConnsPerIP < 0 {
-		panic("gofi: Config timeouts and connection limits must not be negative")
 	}
 	if config.ReadTimeout > 0 {
 		s.lifecycle.transport.ReadTimeout = config.ReadTimeout

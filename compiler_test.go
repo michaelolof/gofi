@@ -2,6 +2,7 @@ package gofi
 
 import (
 	"encoding/json"
+	"fmt"
 	"log"
 	"reflect"
 	"strconv"
@@ -698,4 +699,60 @@ func TestGF17_RecursiveTypes(t *testing.T) {
 	if msg := frPanics(func() { frRegister[WithSpec](frSpecRouter()) }); msg != "" {
 		t.Fatalf("a spec field panicked: %q", msg)
 	}
+}
+
+// Audit API-11: a struct value or a typed nil pointer is accepted as a schema
+// and describes the same schema as a pointer to the struct; both used to panic
+// in reflect at registration.
+func TestAuditSchemaValueAndTypedNil(t *testing.T) {
+	type S struct {
+		Request struct {
+			Query struct {
+				N int `json:"n" default:"3"`
+			}
+		}
+		Ok struct {
+			Body struct {
+				N int `json:"n"`
+			}
+		}
+	}
+	for name, schema := range map[string]any{"value": S{}, "typed nil": (*S)(nil), "pointer": &S{}} {
+		r := NewRouter()
+		r.Get("/x", RouteOptions{Schema: schema, Handler: func(c Context) error {
+			s, err := ValidateAndBind[S](c)
+			if err != nil {
+				return err
+			}
+			var out S
+			out.Ok.Body.N = s.Request.Query.N
+			return c.Send(200, out.Ok)
+		}})
+		resp, err := r.Test(TestOptions{Method: "GET", Path: "/x"})
+		assert.NoError(t, err, name)
+		assert.Equal(t, `200 {"n":3}`, fmt.Sprint(resp.Code(), " ", resp.BodyString()), name)
+	}
+}
+
+type auditRef string
+
+func (auditRef) Region() string           { return "eu" }
+func (auditRef) Prefixed(p string) string { return p + "eu" }
+
+// Audit API-11: a tag that names a method (example:"@Method") uses only a
+// method that takes no arguments; any other is read as the literal text, where
+// it used to panic in reflect.
+func TestAuditTagReferenceNeedsNoArguments(t *testing.T) {
+	type S struct {
+		Ok struct {
+			Body struct {
+				A auditRef `json:"a" example:"@Region"`
+				B auditRef `json:"b" example:"@Prefixed"`
+			}
+		}
+	}
+	compiled := NewRouter().(*serveMux).compileSchema(&S{}, Info{})
+	props := compiled.specs.responsesSchema["Ok"].Properties
+	assert.Equal(t, "eu", props["a"].Example)
+	assert.Equal(t, "@Prefixed", props["b"].Example)
 }

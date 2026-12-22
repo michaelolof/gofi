@@ -78,7 +78,8 @@ If you want the shortest path to a correct websocket route in Gofi, the recommen
 3. Put message contracts in `Schema.WebSocket` when the session uses structured JSON frames.
 4. Use `HandshakeAuto` or `HandshakeSelective` when invalid clients should be rejected before upgrade.
 5. Use `Session.ReadJSON`, `Session.WriteJSON`, and `Session.WriteError` for JSON-based protocols.
-6. Add `Runtime.MaxMessageBytes`, `ReadTimeout`, `WriteTimeout`, and optionally a `SessionRegistry` for production routes.
+6. Add `Runtime.MaxMessageBytes`, `ReadTimeout`, `WriteTimeout`, and optionally a `SessionRegistry` for production routes. `MaxMessageBytes` has no default: zero means no limit.
+7. Behind a proxy that rewrites `Host`, set `Runtime.CheckOrigin: websocket.SameOrigin` with a `gofi.TrustPolicy`.
 
 If your route is only pushing server-to-client updates and the client never needs to send live frames back, Gofi streaming is often simpler than WebSockets.
 
@@ -191,9 +192,11 @@ Use one of:
 
 Selective mode uses `Selectors` to choose which request parts must validate before upgrade.
 
+Any other `Mode` value panics when `DefineWebSocket` runs.
+
 ### `Runtime`
 
-This holds the operational websocket settings used by `DefineWebSocket`, such as limits, timeouts, hooks, registries, and any lower-level runtime helpers.
+This holds the operational websocket settings used by `DefineWebSocket`, such as limits, timeouts, hooks, registries, the origin check, and any lower-level runtime helpers. A negative `MaxMessageBytes`, `ReadTimeout` or `WriteTimeout` panics when the route is defined.
 
 ### `Handler`
 
@@ -281,6 +284,12 @@ Use `s.Context()` when you need:
 
 Gofi copies the request context before the socket handler starts, which makes it safe to access for the lifetime of the websocket session.
 
+`s.Context().Context()` is the session's Go context. It ends when the session ends or the server shuts down, not when the upgrade request returns, and it keeps the values middleware set on the request with `gofi.SetRequestContext`, such as an authenticated principal:
+
+```go
+principal, _ := s.Context().Context().Value(principalKey{}).(string)
+```
+
 ## The Session Type
 
 `Session` is the main abstraction you work with inside handlers.
@@ -303,7 +312,7 @@ func (s *Session) CloseWithReason(code int, reason string) error
 
 ### Concurrency
 
-`WriteMessage`, `WriteJSON` and `WriteError` are serialized internally, so a broadcaster goroutine can write to a session while its handler also writes. Reads (`ReadMessage`, `ReadJSON`) must stay on one goroutine at a time. Writing through `Conn()` directly bypasses the session lock: the underlying connection supports one writer at a time and panics on concurrent writes.
+`WriteMessage`, `WriteJSON` and `WriteError` are serialized internally, so a broadcaster goroutine can write to a session while its handler also writes. Reads (`ReadMessage`, `ReadJSON`) must stay on one goroutine at a time. `Close`, `CloseWithReason` and registry draining are safe to call while another goroutine reads or writes; after them, the session's reads and writes return `net.ErrClosed`. Stop reading and writing from other goroutines when the handler returns: the connection then goes back to the server. Writing through `Conn()` directly bypasses the session lock: the underlying connection supports one writer at a time and panics on concurrent writes.
 
 A panic inside a session handler is recovered, logged and reported to `Hooks.OnSessionError`; the session is closed and the server keeps running.
 
@@ -361,7 +370,7 @@ That means error shape is now schema-driven instead of being forced into a built
 
 ### `Close()`
 
-Closes the socket.
+Closes the socket. A read or write blocked on another goroutine returns with an error, and later reads and writes through the session return `net.ErrClosed`.
 
 ### `CloseWithReason()`
 
@@ -385,8 +394,11 @@ type Options struct {
 	OutboundSchema any
 	Hooks websocket.Hooks
 	Registry *websocket.SessionRegistry
+	CheckOrigin func(c gofi.Context) bool
 }
 ```
+
+A negative `MaxMessageBytes`, `ReadTimeout` or `WriteTimeout` panics when the handler is built, as it does for `DefineWebSocket`.
 
 `websocket.RuntimeOptions` is the route-level operational subset used by `DefineWebSocket`.
 
@@ -401,13 +413,36 @@ Important distinction:
 
 Custom websocket upgrader.
 
-Use this when you need to change low-level upgrade behavior exposed by `fasthttp/websocket.FastHTTPUpgrader`, for example origin checks or compression-related settings.
+Use this when you need to change low-level upgrade behavior exposed by `fasthttp/websocket.FastHTTPUpgrader`, for example compression-related settings.
 
-If you do not set it, Gofi uses the default upgrader.
+If you do not set it, Gofi uses the default upgrader. Its origin check refuses a browser handshake with `403` unless the `Origin` host equals the raw `Host` header.
+
+### `CheckOrigin`
+
+Decides whether to accept the handshake's `Origin`, with the request's `gofi.Context`. A refused origin gets `403 Forbidden`.
+
+`websocket.SameOrigin` accepts an `Origin` whose scheme and host are the ones `gofi.Scheme` and `gofi.Host` report: behind a `gofi.TrustPolicy`, the ones the trusted proxy forwarded. Hosts compare without case and a default port is ignored. A request without an `Origin` header, as non-browser clients send, is accepted.
+
+```go
+trust, err := gofi.TrustPolicy(gofi.TrustOptions{TrustedProxies: []string{"10.0.0.0/8"}})
+if err != nil {
+	log.Fatal(err)
+}
+r.Use(trust)
+
+r.Get("/ws", websocket.DefineWebSocket(websocket.WebSocketOptions{
+	Runtime: websocket.RuntimeOptions{CheckOrigin: websocket.SameOrigin},
+	Handler: func(s *websocket.Session) error { return nil },
+}))
+```
+
+The upgrader's own `CheckOrigin` only sees the raw request, so it cannot use what a `TrustPolicy` resolved. Set either `CheckOrigin` or `Upgrader.CheckOrigin`; setting both panics.
 
 ### `MaxMessageBytes`
 
-Limits the maximum inbound message size.
+Limits the maximum inbound message size, in bytes. A message over it ends the session's reads with an error.
+
+The default is `0`, which means no limit: a single client can then send one frame large enough to exhaust memory. Set it on every route that accepts untrusted clients.
 
 Why this exists:
 
@@ -816,7 +851,7 @@ Useful for:
 
 ### `OnUpgradeError`
 
-Runs when the upgrade fails.
+Runs when the upgrade fails or is refused before it starts: while the registry drains (`503`), at the registry's session limit (`503`), for a request that is not a websocket upgrade (`426`), when handshake validation fails (`400`), and when the upgrader rejects the handshake, for example a refused origin (`403`). Every upgrade attempt is followed by exactly one `OnUpgradeSuccess` or `OnUpgradeError`.
 
 Useful for:
 
@@ -835,7 +870,7 @@ Useful for:
 
 ### `OnSessionEnd`
 
-Runs when the session finishes. It receives the session duration.
+Runs when the session finishes. It receives the session duration. The session is already removed from the registry, and the connection is closed afterwards even if the hook panics.
 
 Useful for:
 
@@ -897,7 +932,7 @@ if err := registry.DrainContext(shutdownCtx); err != nil {
 	return err
 }
 
-return r.Shutdown()
+return r.ShutdownWithContext(shutdownCtx)
 ```
 
 While draining is active, new websocket upgrades are rejected with `503 Service Unavailable`.
@@ -1040,10 +1075,10 @@ func main() {
 			}
 		},
 		Runtime: websocket.RuntimeOptions{
-			Registry:          registry,
-			MaxMessageBytes:   1 << 20,
-			ReadTimeout:       30 * time.Second,
-			WriteTimeout:      10 * time.Second,
+			Registry:        registry,
+			MaxMessageBytes: 1 << 20,
+			ReadTimeout:     30 * time.Second,
+			WriteTimeout:    10 * time.Second,
 			Hooks: websocket.Hooks{
 				OnUpgradeError: func(ctx gofi.Context, err error) {
 					log.Printf("upgrade failed path=%s err=%v", ctx.Path(), err)
@@ -1062,7 +1097,7 @@ func main() {
 	}))
 
 	go func() {
-		if err := gofi.ListenAndServe(":8080", r); err != nil {
+		if err := r.Listen(":8080"); err != nil {
 			log.Fatal(err)
 		}
 	}()
@@ -1078,7 +1113,10 @@ func main() {
 		log.Printf("drain failed: %v", err)
 	}
 
-	if err := r.Shutdown(); err != nil {
+	shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancelShutdown()
+
+	if err := r.ShutdownWithContext(shutdownCtx); err != nil {
 		log.Printf("shutdown failed: %v", err)
 	}
 }
@@ -1148,7 +1186,8 @@ Use `New` when:
 ## Best Practices
 
 - Validate the handshake for authenticated or parameterized sockets.
-- Set `MaxMessageBytes` for every public-facing websocket route.
+- Set `MaxMessageBytes` for every public-facing websocket route; the default is no limit.
+- Use `websocket.SameOrigin` as `CheckOrigin` when a proxy in front of the service rewrites `Host`.
 - Set read and write timeouts in production.
 - Use `Session` for most application code instead of raw `Conn`.
 - Use `WriteJSON` and `ReadJSON` if your protocol is JSON-based.

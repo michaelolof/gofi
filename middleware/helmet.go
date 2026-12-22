@@ -7,6 +7,10 @@ import (
 )
 
 // HelmetConfig defines the config for the Helmet middleware.
+//
+// A string field left empty gets its default. Set a field to "-" to leave its
+// header out of responses; for example CrossOriginEmbedderPolicy: "-" sends no
+// Cross-Origin-Embedder-Policy header.
 type HelmetConfig struct {
 	// XSSProtection enables the X-XSS-Protection header.
 	// Optional. Default: "0"
@@ -20,7 +24,10 @@ type HelmetConfig struct {
 	// Optional. Default: "SAMEORIGIN"
 	XFrameOptions string
 
-	// HSTSMaxAge enables the Strict-Transport-Security header.
+	// HSTSMaxAge enables the Strict-Transport-Security header. It is sent
+	// only on responses to https requests, as gofi.Scheme reports them: behind
+	// a proxy that terminates TLS, register gofi.TrustPolicy before Helmet so
+	// the forwarded scheme is used.
 	// Optional. Default: 0
 	HSTSMaxAge int
 
@@ -138,6 +145,18 @@ func Helmet(config ...HelmetConfig) gofi.MiddlewareFunc {
 		}
 	}
 
+	// "-" opts a header out; it must not be sent as a value.
+	for _, v := range []*string{
+		&cfg.XSSProtection, &cfg.ContentTypeNosniff, &cfg.XFrameOptions, &cfg.ContentSecurityPolicy,
+		&cfg.ReferrerPolicy, &cfg.CrossOriginEmbedderPolicy, &cfg.CrossOriginOpenerPolicy,
+		&cfg.CrossOriginResourcePolicy, &cfg.OriginAgentCluster, &cfg.XDNSPrefetchControl,
+		&cfg.XDownloadOptions, &cfg.XPermittedCrossDomainPolicies,
+	} {
+		if *v == "-" {
+			*v = ""
+		}
+	}
+
 	// Prepare HSTS string
 	var hsts string
 	if cfg.HSTSMaxAge > 0 {
@@ -187,7 +206,9 @@ func Helmet(config ...HelmetConfig) gofi.MiddlewareFunc {
 		if cfg.XPermittedCrossDomainPolicies != "" {
 			h.Set("X-Permitted-Cross-Domain-Policies", cfg.XPermittedCrossDomainPolicies)
 		}
-		if hsts != "" {
+		// Browsers ignore HSTS received over plain http (RFC 6797 section 8.1),
+		// and the RFC forbids sending it there.
+		if hsts != "" && gofi.Scheme(c) == "https" {
 			h.Set("Strict-Transport-Security", hsts)
 		}
 

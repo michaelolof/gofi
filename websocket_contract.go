@@ -1,6 +1,7 @@
 package gofi
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -252,49 +253,75 @@ func (c *compiledWebSocketMessageContract) decode(payload []byte, dst any, direc
 		return fmt.Errorf("websocket %s destination is nil", direction)
 	}
 
-	// A payload in the target's own shape is tried first. If it decodes but
-	// fails validation, keep that error: it is the real reason unless the
-	// payload turns out to be an envelope.
-	var directErr error
-	if variant, ok := c.variantForTarget(dst); ok {
+	// An envelope naming a declared variant is unwrapped even when dst is a
+	// variant type: a variant with no required fields would otherwise accept
+	// the envelope itself as an empty message. A payload without a "payload"
+	// key cannot be an envelope, so messages in the target's own shape skip
+	// the probe.
+	target, hasTarget := c.variantForTarget(dst)
+	probed := !hasTarget || bytes.Contains(payload, envelopePayloadKey)
+	var env wireEnvelope
+	if probed {
+		env = c.probeEnvelope(payload, direction)
+	}
+
+	if !env.declared && hasTarget {
 		if err := json.Unmarshal(payload, dst); err == nil {
-			directErr = validateWebSocketSchemaValue(dst, variant.schema, string(direction), c.custom)
-			if directErr == nil {
-				return nil
-			}
+			return validateWebSocketSchemaValue(dst, target.schema, string(direction), c.custom)
+		}
+		if !probed {
+			env = c.probeEnvelope(payload, direction)
 		}
 	}
 
-	discriminator, rawPayload, err := c.extractWireEnvelope(payload, direction)
-	if err != nil {
-		if directErr != nil {
-			return directErr
+	if !env.declared {
+		if env.err != nil {
+			return env.err
 		}
-		return err
+		return fmt.Errorf("websocket %s payload type '%s' is not declared in the websocket contract", direction, env.discriminator)
 	}
 
-	variant, ok := c.variants[discriminator]
-	if !ok {
-		return fmt.Errorf("websocket %s payload type '%s' is not declared in the websocket contract", direction, discriminator)
+	// A target of the variant's own type receives the payload directly, so
+	// it is decoded once.
+	if hasTarget && target.schemaType == env.variant.schemaType {
+		if err := json.Unmarshal(env.payload, dst); err != nil {
+			return fmt.Errorf("websocket %s validation failed: %w", direction, err)
+		}
+		return validateWebSocketSchemaValue(dst, env.variant.schema, string(direction), c.custom)
 	}
 
-	decoded, err := decodeWebSocketVariantPayload(rawPayload, variant.schemaType)
+	decoded, err := decodeWebSocketVariantPayload(env.payload, env.variant.schemaType)
 	if err != nil {
 		return fmt.Errorf("websocket %s validation failed: %w", direction, err)
 	}
 
-	if target, ok := c.variantForTarget(dst); ok && target.schemaType == variant.schemaType {
-		if err := json.Unmarshal(rawPayload, dst); err != nil {
-			return err
-		}
-		return validateWebSocketSchemaValue(dst, variant.schema, string(direction), c.custom)
-	}
-
-	if err := populateWebSocketEnvelope(dst, c.discriminator, discriminator, decoded); err != nil {
+	if err := populateWebSocketEnvelope(dst, c.discriminator, env.discriminator, decoded); err != nil {
 		return err
 	}
 
-	return validateWebSocketSchemaValue(decoded, variant.schema, string(direction), c.custom)
+	return validateWebSocketSchemaValue(decoded, env.variant.schema, string(direction), c.custom)
+}
+
+// envelopePayloadKey is the key every wire envelope carries.
+var envelopePayloadKey = []byte(`"payload"`)
+
+// wireEnvelope is the result of reading a message as a discriminated
+// envelope. declared is true when the envelope names a declared variant.
+type wireEnvelope struct {
+	discriminator string
+	payload       json.RawMessage
+	variant       compiledWebSocketVariant
+	declared      bool
+	err           error
+}
+
+func (c *compiledWebSocketMessageContract) probeEnvelope(payload []byte, direction WebSocketDirection) wireEnvelope {
+	discriminator, rawPayload, err := c.extractWireEnvelope(payload, direction)
+	env := wireEnvelope{discriminator: discriminator, payload: rawPayload, err: err}
+	if err == nil {
+		env.variant, env.declared = c.variants[discriminator]
+	}
+	return env
 }
 
 func (c *compiledWebSocketMessageContract) variantForValue(payload any) (compiledWebSocketVariant, bool) {
@@ -540,10 +567,15 @@ func getCachedWebSocketStructValidator(t reflect.Type) (*websocketCachedStructVa
 	return actual.(*websocketCachedStructValidator), nil
 }
 
+// buildWebSocketFieldRules lists the fields of t that carry validate tags.
+// As for HTTP schemas, unexported fields are skipped and an embedded struct
+// contributes its promoted fields instead of itself.
 func buildWebSocketFieldRules(t reflect.Type) []websocketStructFieldRule {
 	rules := make([]websocketStructFieldRule, 0, t.NumField())
-	for i := 0; i < t.NumField(); i++ {
-		f := t.Field(i)
+	for _, f := range reflect.VisibleFields(t) {
+		if isPromotedEmbed(f) || !f.IsExported() {
+			continue
+		}
 		rule := f.Tag.Get("validate")
 		if rule == "" {
 			continue
@@ -563,8 +595,15 @@ func (v *websocketCachedStructValidator) validate(payload any, custom rules.Cont
 	}
 
 	for _, f := range v.fields {
-		fv := rv.FieldByIndex(f.index)
-		if err := validators.ValidateWith(fv.Interface(), f.rule, custom); err != nil {
+		// A field promoted through a nil embedded pointer is missing, which
+		// only the presence rules check.
+		var val any
+		if len(f.index) == 1 {
+			val = rv.Field(f.index[0]).Interface()
+		} else if fv, err := rv.FieldByIndexErr(f.index); err == nil {
+			val = fv.Interface()
+		}
+		if err := validators.ValidateWith(val, f.rule, custom); err != nil {
 			return fmt.Errorf("field '%s': %w", f.name, err)
 		}
 	}

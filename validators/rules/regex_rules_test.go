@@ -97,3 +97,55 @@ func TestRegexRules(t *testing.T) {
 		})
 	}
 }
+
+// cron matches a whole value, not a schedule found inside other text.
+func TestIsCronAnchored(t *testing.T) {
+	validator := IsCron(ValidatorContext{Kind: reflect.String})
+	for _, val := range []string{"* * * * *", "0 12 * * 1-5", "*/5 * * * *", "0 0 1,15 * * *", "@daily", "@every 1h30m"} {
+		if err := validator(val); err != nil {
+			t.Errorf("cron %q: %v", val, err)
+		}
+	}
+	for _, val := range []string{"", "rm -rf / * * * * *", "* * * * * ; drop", "every day", "@daily please"} {
+		if err := validator(val); err == nil {
+			t.Errorf("cron %q passed", val)
+		}
+	}
+}
+
+// Regex rules fail a value that is neither a string nor a fmt.Stringer, and a
+// missing value, without a panic.
+func TestRegexRulesNonString(t *testing.T) {
+	for _, kind := range []reflect.Kind{reflect.Int, reflect.String, reflect.Invalid} {
+		validator := IsAlpha(ValidatorContext{Kind: kind})
+		for _, val := range []any{nil, 5, []byte("abc")} {
+			func() {
+				defer func() {
+					if r := recover(); r != nil {
+						t.Errorf("alpha kind %v (%#v) panicked: %v", kind, val, r)
+					}
+				}()
+				if err := validator(val); err == nil {
+					t.Errorf("alpha kind %v (%#v) passed", kind, val)
+				}
+			}()
+		}
+	}
+	// url_encoded is a string rule too.
+	validator := IsURLEncoded(ValidatorContext{Kind: reflect.String})
+	for _, val := range []any{nil, 5} {
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					t.Errorf("url_encoded (%#v) panicked: %v", val, r)
+				}
+			}()
+			if err := validator(val); err == nil {
+				t.Errorf("url_encoded (%#v) passed", val)
+			}
+		}()
+	}
+	if err := validator("a%20b"); err != nil {
+		t.Errorf("url_encoded: %v", err)
+	}
+}

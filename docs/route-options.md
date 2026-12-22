@@ -137,6 +137,9 @@ gofi.Info{
     Deprecated:  false,
     Hidden:      false,                // If true, hides from documentation
     Security:    nil,                  // nil inherits DocsOptions.Security; gofi.NoSecurity marks a public route
+    ExternalDocs: []gofi.ExternalDocs{ // optional, at most one entry
+        {Url: "https://example.com/docs/users", Description: "User guide"},
+    },
 }
 ```
 
@@ -144,8 +147,13 @@ gofi.Info{
 for this route. See [GUIDELINES.md](../GUIDELINES.md#security) for when to
 set it.
 
+`ExternalDocs` takes at most one entry, the operation's `externalDocs` in
+the OpenAPI document. More than one panics when the route is registered.
+
 ### 2. Schema (`Schema`)
 Defines the request and response structure. See the [Schema Guide](schema-info.md) for full details.
+Pass a pointer to a zero value, `&getUserSchema{}`; a value or a typed nil
+pointer, `(*getUserSchema)(nil)`, compiles the same schema.
 
 ### 3. Meta (`Meta`)
 The `Meta` field allows you to attach static, arbitrary data to a route. This data is accessible inside the handler via `c.Meta()`. This is useful for things like permission scopes, feature flags, or any static configuration.
@@ -180,13 +188,13 @@ var MyHandler = gofi.DefineHandler(gofi.RouteOptions{
 You can now specify which components to validate or bind using `Validate` and `ValidateAndBind`. This is useful for optimizing performance and focusing on specific parts of the request.
 
 ```go
-// Validate only Headers and Query
-if err := gofi.Validate(c, gofi.Headers, gofi.Query); err != nil {
+// Validate only Header and Query
+if err := gofi.Validate(c, gofi.Header, gofi.Query); err != nil {
     return err
 }
 
-// Bind only Body and Cookies
-s, err := gofi.ValidateAndBind[UserSchema](c, gofi.Body, gofi.Cookies)
+// Bind only Body and Cookie
+s, err := gofi.ValidateAndBind[UserSchema](c, gofi.Body, gofi.Cookie)
 if err != nil {
     return err
 }
@@ -210,7 +218,7 @@ Apply middleware to all routes on the router:
 
 ```go
 r.Use(func(c gofi.Context) error {
-    log.Println("Request received:", c.Request().URL.Path)
+    log.Println("Request received:", c.Request().URL.Path())
     return c.Next()
 })
 ```

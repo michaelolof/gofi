@@ -4,6 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+
+	"github.com/michaelolof/gofi/utils"
 )
 
 // Validates if a primitive value is one of the defined arguments
@@ -15,7 +17,8 @@ func IsOneOf(c ValidatorContext) func(arg any) error {
 	}
 
 	// Check if we can use direct comparison (primitives and their aliases)
-	useDirect := isPrimitiveKind(c.Type.Kind())
+	kind := c.Type.Kind()
+	useDirect := isPrimitiveKind(kind)
 
 	// Pre-convert options during initialization
 	var (
@@ -24,6 +27,16 @@ func IsOneOf(c ValidatorContext) func(arg any) error {
 	)
 
 	for i, opt := range c.Options {
+		// Options from a validate tag are strings: parse them into the
+		// field's number or bool type.
+		if s, ok := opt.(string); ok && kind != reflect.String && useDirect {
+			parsed, err := utils.PrimitiveFromStr(kind, s)
+			if err != nil {
+				initErrors = append(initErrors, fmt.Errorf("option %d: %q is not a valid %s", i, s, c.Type))
+				continue
+			}
+			opt = parsed
+		}
 		optType := reflect.TypeOf(opt)
 
 		// Fast path for direct comparable types

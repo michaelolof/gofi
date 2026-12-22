@@ -1,7 +1,10 @@
 package middleware
 
 import (
+	"mime"
 	"os"
+	"path/filepath"
+	"strings"
 
 	"github.com/michaelolof/gofi"
 	"github.com/valyala/fasthttp"
@@ -9,8 +12,10 @@ import (
 
 // FaviconConfig defines the config for the Favicon middleware.
 type FaviconConfig struct {
-	// File holds the path to an actual favicon file.
-	// Optional. Default: ""
+	// File holds the path to an actual favicon file. Its Content-Type comes
+	// from its extension when that names an image type (.png, .svg, .gif, and
+	// so on), and is image/x-icon otherwise.
+	// Optional. Default: "", which serves a built-in image/x-icon.
 	File string
 
 	// URL for the favicon to serve.
@@ -61,9 +66,13 @@ func Favicon(config ...FaviconConfig) gofi.MiddlewareFunc {
 
 	// Read actual file if provided, otherwise serve the minimal transparent icon payload
 	iconData := defaultFavicon
+	contentType := "image/x-icon"
 	if cfg.File != "" {
 		if data, err := os.ReadFile(cfg.File); err == nil {
 			iconData = data
+			if t := mime.TypeByExtension(filepath.Ext(cfg.File)); strings.HasPrefix(t, "image/") {
+				contentType = t
+			}
 		}
 	}
 
@@ -77,11 +86,12 @@ func Favicon(config ...FaviconConfig) gofi.MiddlewareFunc {
 			return c.Next()
 		}
 
-		// It's the favicon route: Serve it
-		c.Writer().Header().Set(fasthttp.HeaderContentType, "image/x-icon")
-		c.Writer().Header().Set(fasthttp.HeaderCacheControl, cfg.CacheControl)
-
-		// c.Send(statusCode, byte slice data)
-		return c.SendString(fasthttp.StatusOK, string(iconData))
+		// It's the favicon route: serve it. Headers are set on the response
+		// itself so middleware that reads it after the chain, such as Cache,
+		// sees the image type.
+		h := &c.Request().Context().Response.Header
+		h.SetContentType(contentType)
+		h.Set(fasthttp.HeaderCacheControl, cfg.CacheControl)
+		return c.SendBytes(fasthttp.StatusOK, iconData)
 	}
 }

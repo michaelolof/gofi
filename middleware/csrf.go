@@ -31,16 +31,20 @@ type CSRFConfig struct {
 	// TrustedOrigins lists additional origins (scheme://host[:port]) allowed
 	// to send unsafe requests. An unsafe request whose Origin header is
 	// neither its own origin nor listed is rejected; requests without an
-	// Origin header (non-browser clients) are checked by token only.
+	// Origin header (non-browser clients) are checked by token only. Origins
+	// are compared with the scheme and host in lower case and the default
+	// port (:80 for http, :443 for https) removed.
 	TrustedOrigins []string
 
 	// KeyLookup is a string in the form of "<source>:<key>" that is used
 	// to extract token from the request.
 	// Optional. Default: "header:X-CSRF-Token"
 	// Possible values: "header:<name>", "query:<name>", "param:<name>", "form:<name>"
+	// "form:" reads URL-encoded and multipart/form-data request bodies.
 	KeyLookup string
 
-	// CookieName is the name of the CSRF cookie.
+	// CookieName is the name of the CSRF cookie. It must be a valid cookie
+	// name (an HTTP token: no spaces, '=', ';', quotes or other separators).
 	// Optional. Default: "csrf_"
 	CookieName string
 
@@ -139,6 +143,11 @@ func CSRF(cfg CSRFConfig) (gofi.MiddlewareFunc, error) {
 			return nil, errors.New("gofi/middleware: invalid CSRF " + name)
 		}
 	}
+	// net/http writes no Set-Cookie at all for a name that is not a token,
+	// which would make every unsafe request fail.
+	if (&http.Cookie{Name: cfg.CookieName, Value: "v"}).Valid() != nil {
+		return nil, errors.New("gofi/middleware: invalid CSRF CookieName")
+	}
 	var sameSite http.SameSite
 	switch strings.ToLower(cfg.CookieSameSite) {
 	case "lax":
@@ -164,7 +173,7 @@ func CSRF(cfg CSRFConfig) (gofi.MiddlewareFunc, error) {
 	}
 	trusted := map[string]bool{}
 	for _, o := range cfg.TrustedOrigins {
-		trusted[strings.TrimSuffix(o, "/")] = true
+		trusted[normalizeOrigin(strings.TrimSuffix(o, "/"))] = true
 	}
 
 	extract := func(c gofi.Context) string {
@@ -176,7 +185,9 @@ func CSRF(cfg CSRFConfig) (gofi.MiddlewareFunc, error) {
 		case "param":
 			return c.Param(key)
 		default:
-			_ = c.Request().ParseForm()
+			// ParseMultipartForm fills PostForm from URL-encoded bodies too,
+			// and returns an error only for a body that is not multipart.
+			_ = c.Request().ParseMultipartForm(0)
 			return c.Request().PostForm.Get(key)
 		}
 	}
@@ -222,7 +233,8 @@ func CSRF(cfg CSRFConfig) (gofi.MiddlewareFunc, error) {
 
 		if !safe {
 			if origin := c.HeaderVal("Origin"); origin != "" {
-				self := gofi.Scheme(c) + "://" + gofi.Host(c)
+				origin = normalizeOrigin(origin)
+				self := normalizeOrigin(gofi.Scheme(c) + "://" + gofi.Host(c))
 				if origin != self && !trusted[origin] {
 					return cfg.ErrorHandler(c)
 				}
@@ -251,4 +263,22 @@ func CSRF(cfg CSRFConfig) (gofi.MiddlewareFunc, error) {
 		c.Writer().Header().Add("Set-Cookie", cookie.String())
 		return c.Next()
 	}, nil
+}
+
+// normalizeOrigin lower-cases the scheme and host of a scheme://host[:port]
+// origin and removes the scheme's default port, so origins that name the same
+// site compare equal. Other values, such as "null", are returned unchanged.
+func normalizeOrigin(origin string) string {
+	scheme, host, ok := strings.Cut(origin, "://")
+	if !ok {
+		return origin
+	}
+	scheme, host = strings.ToLower(scheme), strings.ToLower(host)
+	switch {
+	case scheme == "http":
+		host = strings.TrimSuffix(host, ":80")
+	case scheme == "https":
+		host = strings.TrimSuffix(host, ":443")
+	}
+	return scheme + "://" + host
 }

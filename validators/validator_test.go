@@ -234,3 +234,90 @@ func TestCustomRulesKeepNamedTypes(t *testing.T) {
 		t.Fatalf("got %#v", got)
 	}
 }
+
+// ValidateWith checks every rule before omitempty can skip any, and rejects
+// omitempty combined with a rule that demands a value, as routes do at
+// registration.
+func TestValidateWith_ChecksAllRulesFirst(t *testing.T) {
+	err := Validate("", "omitempty,dive")
+	if err == nil || err.Error() != `unknown validation rule "dive"` {
+		t.Fatalf("empty value: got %v, want unknown validation rule error", err)
+	}
+	for _, val := range []any{"", "x", nil} {
+		for _, tag := range []string{"omitempty,required", "present,omitempty"} {
+			err := Validate(val, tag)
+			if err == nil || !strings.Contains(err.Error(), "omitempty cannot be combined") {
+				t.Errorf("Validate(%#v, %q): got %v, want the omitempty conflict", val, tag, err)
+			}
+		}
+	}
+}
+
+// required with allow_zero accepts a zero value but not a missing one, as on
+// request fields.
+func TestValidateWith_RequiredAllowZero(t *testing.T) {
+	for _, val := range []any{0, "", false, 0.0} {
+		if err := Validate(val, "required,allow_zero"); err != nil {
+			t.Errorf("Validate(%#v): got %v, want nil", val, err)
+		}
+		if err := Validate(val, "allow_zero,required"); err != nil {
+			t.Errorf("Validate(%#v) allow_zero first: got %v, want nil", val, err)
+		}
+		if err := Validate(val, "required"); err == nil {
+			t.Errorf("Validate(%#v) without allow_zero: got nil, want error", val)
+		}
+	}
+	var missing *int
+	if err := Validate(missing, "required,allow_zero"); err == nil {
+		t.Error("nil pointer: got nil, want error")
+	}
+	if err := Validate(nil, "required,allow_zero"); err == nil {
+		t.Error("nil: got nil, want error")
+	}
+	if err := Validate(0, "required,allow_zero,min=1"); err == nil {
+		t.Error("other rules still run: got nil, want error")
+	}
+}
+
+type embeddedBase struct {
+	ID string `validate:"required"`
+}
+
+type EmbeddedExported struct {
+	Code string `validate:"len=3"`
+}
+
+type structWithHiddenAndEmbedded struct {
+	embeddedBase
+	*EmbeddedExported
+	Name   string `validate:"required"`
+	secret string `validate:"required"`
+}
+
+// ValidateStruct skips unexported fields and checks fields promoted from
+// embedded structs.
+func TestValidateStruct_UnexportedAndEmbedded(t *testing.T) {
+	ok := structWithHiddenAndEmbedded{
+		embeddedBase:     embeddedBase{ID: "1"},
+		EmbeddedExported: &EmbeddedExported{Code: "abc"},
+		Name:             "n",
+	}
+	if err := ValidateStruct(ok); err != nil {
+		t.Fatalf("valid struct: %v", err)
+	}
+
+	bad := structWithHiddenAndEmbedded{EmbeddedExported: &EmbeddedExported{Code: "ab"}, Name: "n"}
+	err := ValidateStruct(&bad)
+	if err == nil || !strings.Contains(err.Error(), "field 'ID'") || !strings.Contains(err.Error(), "field 'Code'") {
+		t.Fatalf("promoted fields: got %v, want errors on ID and Code", err)
+	}
+	if strings.Contains(err.Error(), "secret") {
+		t.Fatalf("unexported field was validated: %v", err)
+	}
+
+	// A nil embedded pointer has no fields; only required and present fail.
+	noEmbed := structWithHiddenAndEmbedded{embeddedBase: embeddedBase{ID: "1"}, Name: "n"}
+	if err := ValidateStruct(noEmbed); err != nil {
+		t.Fatalf("nil embedded pointer: %v", err)
+	}
+}

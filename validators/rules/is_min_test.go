@@ -1,6 +1,7 @@
 package rules
 
 import (
+	"math"
 	"reflect"
 	"testing"
 
@@ -67,4 +68,26 @@ func TestIsMin(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A limit that is not a number fails every value instead of acting as 0, and
+// a missing value is an error rather than a panic.
+func TestIsMinBadLimitAndNil(t *testing.T) {
+	// NaN and ±Inf are no limit: every value fails (council CR-03).
+	for _, limit := range []any{"NaN", "Inf", "-Inf", math.NaN(), math.Inf(1)} {
+		v := IsMin(ValidatorContext{Kind: reflect.Float64, Options: []any{limit}})
+		assert.Error(t, v(5), "limit %v", limit)
+	}
+	for _, kind := range []reflect.Kind{reflect.Int, reflect.String, reflect.Slice, reflect.Invalid} {
+		v := IsMin(ValidatorContext{Kind: kind, Options: []any{"abc"}})
+		assert.Error(t, v(5), "kind %v", kind)
+		assert.Error(t, v("abc"), "kind %v", kind)
+	}
+	assert.NotPanics(t, func() {
+		assert.Error(t, IsMin(ValidatorContext{Kind: reflect.Invalid, Options: []any{1}})(nil))
+	})
+	// Tag limits arrive as strings.
+	v := IsMin(ValidatorContext{Kind: reflect.Int, Options: []any{"3"}})
+	assert.Error(t, v(2))
+	assert.NoError(t, v(3))
 }

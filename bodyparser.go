@@ -78,6 +78,16 @@ type parserContext struct {
 	c *context
 }
 
+// requestBodyLimit is the limit a built-in parser applies when its own
+// MaxRequestSize is zero: the router's Config.BodyLimit, or fallback for a
+// context that isn't the router's.
+func requestBodyLimit(ctx ParserContext, fallback int64) int64 {
+	if p, ok := ctx.(*parserContext); ok && p.c.serverOpts != nil && p.c.serverOpts.bodyLimit > 0 {
+		return int64(p.c.serverOpts.bodyLimit)
+	}
+	return fallback
+}
+
 func (p *parserContext) Writer() ResponseWriter {
 	return p.c.Writer()
 }

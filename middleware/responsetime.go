@@ -25,7 +25,9 @@ var ResponseTimeConfigDefault = ResponseTimeConfig{
 	Suffix: "ms",
 }
 
-// ResponseTime creates a new middleware handler
+// ResponseTime creates a new middleware handler. It sets the header on the
+// response itself after the chain returns, so the header is sent even when
+// the handler has already written headers through c.Writer().
 func ResponseTime(config ...ResponseTimeConfig) gofi.MiddlewareFunc {
 	// Set default config
 	cfg := ResponseTimeConfigDefault
@@ -48,7 +50,9 @@ func ResponseTime(config ...ResponseTimeConfig) gofi.MiddlewareFunc {
 
 		val := strconv.FormatFloat(float64(diff.Microseconds())/1000.0, 'f', 2, 64)
 
-		c.Writer().Header().Set(cfg.Header, val+cfg.Suffix)
+		// Set natively: once the handler has written through c.Writer(), edits
+		// to the Writer() header view no longer reach the response.
+		c.Request().Context().Response.Header.Set(cfg.Header, val+cfg.Suffix)
 
 		return err
 	}

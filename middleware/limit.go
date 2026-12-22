@@ -65,9 +65,11 @@ type RateLimitConfig struct {
 	// Store counts requests. Default: an in-memory store bounded by MaxKeys,
 	// local to this process.
 	Store RateLimitStore
-	// MaxKeys bounds keys in the default in-memory store. When full, expired
-	// keys are swept; if none can be removed, requests from new keys get 503.
-	// Default: 100000.
+	// MaxKeys bounds keys in the default in-memory store. When it is full, a
+	// request from a new key sweeps out expired keys, but sweeps run at most
+	// once a second (once per quarter window for windows under four seconds),
+	// so new keys cannot force a full scan on every request. Until a sweep
+	// frees room, requests from new keys get 503. Default: 100000.
 	MaxKeys int
 	// FailOpen admits requests when the store returns an error. By default
 	// such requests are rejected with 503.
@@ -84,18 +86,29 @@ type rateWindow struct {
 
 // memoryRateStore is the default, process-local RateLimitStore.
 type memoryRateStore struct {
-	mu      sync.Mutex
-	windows map[string]*rateWindow
-	maxKeys int
+	mu        sync.Mutex
+	windows   map[string]*rateWindow
+	maxKeys   int
+	lastSweep time.Time        // when a full store last swept expired keys
+	now       func() time.Time // clock for tests; nil means time.Now
+}
+
+// rateSweepInterval is the shortest time between two sweeps of a full store.
+func rateSweepInterval(window time.Duration) time.Duration {
+	return min(window/4, time.Second)
 }
 
 func (m *memoryRateStore) Increment(_ context.Context, key string, window time.Duration) (int, time.Duration, error) {
 	now := time.Now()
+	if m.now != nil {
+		now = m.now()
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	w, ok := m.windows[key]
 	if !ok {
-		if len(m.windows) >= m.maxKeys {
+		if len(m.windows) >= m.maxKeys && now.Sub(m.lastSweep) >= rateSweepInterval(window) {
+			m.lastSweep = now
 			for k, v := range m.windows {
 				if now.Sub(v.start) >= window {
 					delete(m.windows, k)
@@ -116,7 +129,8 @@ func (m *memoryRateStore) Increment(_ context.Context, key string, window time.D
 }
 
 // RateLimit limits each key to cfg.Requests (or RequestsFor) per cfg.Window.
-// Requests over the limit get 429 with Retry-After.
+// Requests over the limit get 429 with Retry-After: the seconds until the
+// window resets, rounded up and never less than 1.
 func RateLimit(cfg RateLimitConfig) (gofi.MiddlewareFunc, error) {
 	if cfg.Requests <= 0 || cfg.Window <= 0 {
 		return nil, errors.New("gofi/middleware: RateLimit requires positive Requests and Window")
@@ -158,6 +172,8 @@ func RateLimit(cfg RateLimitConfig) (gofi.MiddlewareFunc, error) {
 			if resetIn > time.Duration(seconds)*time.Second {
 				seconds++
 			}
+			// A store may report a window that has already reset.
+			seconds = max(seconds, 1)
 			c.Request().Context().Response.Header.Set("Retry-After", strconv.Itoa(seconds))
 			return gofi.NewHTTPError(http.StatusTooManyRequests, http.StatusText(http.StatusTooManyRequests))
 		}

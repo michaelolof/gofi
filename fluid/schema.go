@@ -1,5 +1,11 @@
 package fluid
 
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+)
+
 // SchemaObject represents an OpenAPI 3.0.3 Schema Object.
 //
 // When Ref is set (via RefSchema), it represents a $ref reference and
@@ -10,6 +16,14 @@ package fluid
 // via full JSON Schema 2020-12 support) but is included here as a
 // widely-supported de-facto extension for expressing single-value
 // schemas without resorting to a single-element Enum.
+//
+// ExclusiveMinimum and ExclusiveMaximum hold a bound, as in OpenAPI 3.1. In
+// OpenAPI 3.0.3, the version Gofi writes, exclusiveMinimum and
+// exclusiveMaximum are booleans that make minimum and maximum exclusive, so
+// the JSON form writes an exclusive bound that way: ExclusiveMinimum 0 is
+// written as "minimum": 0, "exclusiveMinimum": true. When Minimum is also set,
+// the stricter of the two bounds is written, and likewise for the maximum.
+// Decoding reads either form.
 //
 // See: https://spec.openapis.org/oas/v3.0.3#schema-object
 type SchemaObject struct {
@@ -50,6 +64,73 @@ type SchemaObject struct {
 	WriteOnly            bool                    `json:"writeOnly,omitempty"`
 	XML                  *XMLObject              `json:"xml,omitempty"`
 	ExternalDocs         *ExternalDocsObject     `json:"externalDocs,omitempty"`
+}
+
+// MarshalJSON writes s as an OpenAPI 3.0.3 Schema Object, with exclusive
+// bounds in the 3.0.3 form.
+func (s SchemaObject) MarshalJSON() ([]byte, error) {
+	type plain SchemaObject
+	out := struct {
+		plain
+		Minimum          *float64 `json:"minimum,omitempty"`
+		Maximum          *float64 `json:"maximum,omitempty"`
+		ExclusiveMinimum bool     `json:"exclusiveMinimum,omitempty"`
+		ExclusiveMaximum bool     `json:"exclusiveMaximum,omitempty"`
+	}{plain: plain(s)}
+	out.Minimum, out.ExclusiveMinimum = schemaBound(s.Minimum, s.ExclusiveMinimum, func(exclusive, inclusive float64) bool { return exclusive >= inclusive })
+	out.Maximum, out.ExclusiveMaximum = schemaBound(s.Maximum, s.ExclusiveMaximum, func(exclusive, inclusive float64) bool { return exclusive <= inclusive })
+	return json.Marshal(out)
+}
+
+// UnmarshalJSON reads an OpenAPI Schema Object, with exclusive bounds in the
+// 3.0.3 form (a boolean beside minimum or maximum) or the 3.1 form (a
+// number).
+func (s *SchemaObject) UnmarshalJSON(data []byte) error {
+	type plain SchemaObject
+	in := struct {
+		*plain
+		ExclusiveMinimum json.RawMessage `json:"exclusiveMinimum,omitempty"`
+		ExclusiveMaximum json.RawMessage `json:"exclusiveMaximum,omitempty"`
+	}{plain: (*plain)(s)}
+	if err := json.Unmarshal(data, &in); err != nil {
+		return err
+	}
+	var err error
+	if s.Minimum, s.ExclusiveMinimum, err = readSchemaBound("exclusiveMinimum", in.ExclusiveMinimum, s.Minimum); err != nil {
+		return err
+	}
+	s.Maximum, s.ExclusiveMaximum, err = readSchemaBound("exclusiveMaximum", in.ExclusiveMaximum, s.Maximum)
+	return err
+}
+
+// schemaBound returns the bound to write for an inclusive and an exclusive
+// bound, and whether it is exclusive. stricter reports whether the exclusive
+// bound is at least as strict as the inclusive one.
+func schemaBound(inclusive, exclusive *float64, stricter func(exclusive, inclusive float64) bool) (*float64, bool) {
+	if exclusive == nil {
+		return inclusive, false
+	}
+	if inclusive != nil && !stricter(*exclusive, *inclusive) {
+		return inclusive, false
+	}
+	return exclusive, true
+}
+
+// readSchemaBound reads an exclusiveMinimum or exclusiveMaximum keyword,
+// returning the inclusive and the exclusive bound.
+func readSchemaBound(keyword string, raw json.RawMessage, bound *float64) (*float64, *float64, error) {
+	switch v := bytes.TrimSpace(raw); {
+	case len(v) == 0, string(v) == "false", string(v) == "null":
+		return bound, nil, nil
+	case string(v) == "true":
+		return nil, bound, nil
+	default:
+		var n float64
+		if err := json.Unmarshal(v, &n); err != nil {
+			return nil, nil, fmt.Errorf("fluid: %s must be a boolean or a number, got %s", keyword, v)
+		}
+		return bound, &n, nil
+	}
 }
 
 // ---- Convenience Constructors ----
@@ -193,13 +274,15 @@ func (s SchemaObject) WithMaximum(max *float64) SchemaObject {
 	return s
 }
 
-// WithExclusiveMinimum sets the exclusiveMinimum constraint.
+// WithExclusiveMinimum sets an exclusive lower bound. It is written in the
+// OpenAPI 3.0.3 form; see SchemaObject.
 func (s SchemaObject) WithExclusiveMinimum(min *float64) SchemaObject {
 	s.ExclusiveMinimum = min
 	return s
 }
 
-// WithExclusiveMaximum sets the exclusiveMaximum constraint.
+// WithExclusiveMaximum sets an exclusive upper bound. It is written in the
+// OpenAPI 3.0.3 form; see SchemaObject.
 func (s SchemaObject) WithExclusiveMaximum(max *float64) SchemaObject {
 	s.ExclusiveMaximum = max
 	return s

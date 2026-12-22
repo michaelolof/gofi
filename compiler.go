@@ -3,6 +3,7 @@ package gofi
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"reflect"
 	"regexp"
 	"slices"
@@ -23,9 +24,17 @@ type compiledSchema struct {
 
 func (s *serveMux) compileSchema(schema any, info Info) compiledSchema {
 
+	// A schema is usually a pointer to a struct; a struct value or a typed
+	// nil pointer describes the same schema.
 	var strct = reflect.TypeOf(schema)
-	if strct.Kind() == reflect.Pointer || strct.Kind() == reflect.Interface {
+	schemaVal := reflect.ValueOf(schema)
+	if strct.Kind() == reflect.Pointer {
 		strct = strct.Elem()
+		if schemaVal.IsNil() {
+			schemaVal = reflect.New(strct).Elem()
+		} else {
+			schemaVal = schemaVal.Elem()
+		}
 	}
 
 	optsObj := initOpenapiOperationObject()
@@ -36,7 +45,13 @@ func (s *serveMux) compileSchema(schema any, info Info) compiledSchema {
 	optsObj.Summary = info.Summary
 	optsObj.urlPath = info.Url
 	optsObj.Description = info.Description
-	optsObj.ExternalDocs = info.ExternalDocs
+	switch n := len(info.ExternalDocs); {
+	case n > 1:
+		panic(fmt.Sprintf("gofi: Info.ExternalDocs has %d entries; an OpenAPI operation documents one", n))
+	case n == 1:
+		docs := info.ExternalDocs[0]
+		optsObj.ExternalDocs = &docs
+	}
 	optsObj.Tags = info.Tags
 	if info.Deprecated {
 		optsObj.Deprecated = &info.Deprecated
@@ -53,7 +68,7 @@ func (s *serveMux) compileSchema(schema any, info Info) compiledSchema {
 			continue
 		}
 
-		obj := reflect.ValueOf(schema).Elem().FieldByName(sf.Name)
+		obj := schemaVal.FieldByName(sf.Name)
 
 		if sf.Name == string(schemaReq) {
 			for _, rqf := range reflect.VisibleFields(sf.Type) {
@@ -115,6 +130,14 @@ func (s *serveMux) compileSchema(schema any, info Info) compiledSchema {
 					optsObj.bodySchema.Nullable = false // a request body of null is rejected
 					optsObj.bodyDeclared = true
 					ruleDefs.jsonBindMaxDepth = compileJSONBindMaxDepth(ruleDefs)
+					// A pointer body stays nil when no body is sent, and a
+					// spec body is decoded by its spec, so neither is filled
+					// from {}, and a default there doesn't stand in for a
+					// required or present property.
+					fillable := rqf.Type.Kind() == reflect.Struct && ruleDefs.spec == nil
+					ruleDefs.needsBody = propertyNeedsValue(ruleDefs, false)
+					ruleDefs.needsJSONBody = propertyNeedsValue(ruleDefs, fillable)
+					ruleDefs.fillsEmptyBody = fillable && propertyHasDefault(ruleDefs)
 					sRules.setReq(sf.Name, ruleDefs)
 				}
 			}
@@ -124,10 +147,11 @@ func (s *serveMux) compileSchema(schema any, info Info) compiledSchema {
 				sRules.websocket = compileWebSocketContract(protocol, s.opts.customValidatorsOrNil())
 			}
 		} else if _, ok := statuses[sf.Name]; ok {
+			// Header and Cookie parameters of the block are documented together.
+			responseParameters := make(openapiParameters, 0, 10)
 			for _, rqf := range reflect.VisibleFields(sf.Type) {
 				rqn := schemaField(rqf.Name)
 				kind := rqf.Type.Kind()
-				responseParameters := make(openapiParameters, 0, 10)
 
 				switch rqn {
 				case schemaHeaders, schemaCookies:
@@ -156,7 +180,14 @@ func (s *serveMux) compileSchema(schema any, info Info) compiledSchema {
 
 						val := getPrimitiveValFromParent(obj.FieldByName(rqf.Name), rqff)
 						ruleDefs := s.getFieldRuleDefs(rqff, val)
-						pruleDefs.attach(name, ruleDefs)
+						// Response headers keep the case they are written
+						// in; the content type, which picks the serializer,
+						// is found by one name, as request headers are.
+						key := name
+						if rqn == schemaHeaders && strings.EqualFold(name, "content-type") {
+							key = "content-type"
+						}
+						pruleDefs.attach(key, ruleDefs)
 						var required *bool
 						if v := ruleDefs.hasRule("required"); v {
 							required = &v
@@ -173,7 +204,6 @@ func (s *serveMux) compileSchema(schema any, info Info) compiledSchema {
 						)
 						sRules.setResps(sf.Name, pruleDefs)
 					}
-					optsObj.responsesParameters[sf.Name] = responseParameters
 
 				case schemaBody:
 					val := getPrimitiveValFromParent(obj, rqf)
@@ -182,6 +212,12 @@ func (s *serveMux) compileSchema(schema any, info Info) compiledSchema {
 					optsObj.responsesSchema[sf.Name] = s.getTypeInfo(rqf.Type, val, name, ruleDefs)
 					sRules.setResps(sf.Name, ruleDefs)
 				}
+			}
+			// Every block is a response, including one with nothing in it
+			// (NoContent struct{}): it has its status and its description.
+			optsObj.responsesParameters[sf.Name] = responseParameters
+			if _, ok := sRules.responses[sf.Name]; !ok {
+				sRules.responses[sf.Name] = map[string]RuleDef{}
 			}
 		}
 	}
@@ -286,6 +322,11 @@ func (s *serveMux) getFieldRuleDefs(sf reflect.StructField, defVal any) *RuleDef
 					if len(optionStr) > 0 {
 						options = strings.Split(optionStr, " ")
 					}
+					if numericLimitRules[ruleName] {
+						if _, err := parseFiniteFloat(optionStr, 64); err != nil || len(options) != 1 {
+							panic(fmt.Sprintf("gofi: rule %q in validate tag %q on field %s needs one number, got %q", ruleName, sf.Tag.Get("validate"), sf.Name, optionStr))
+						}
+					}
 
 					if ruleName == "required" {
 						required = true
@@ -355,6 +396,10 @@ func (s *serveMux) getFieldRuleDefs(sf reflect.StructField, defVal any) *RuleDef
 	return rtn
 }
 
+// numericLimitRules take one number. A tag that gives them anything else is a
+// schema mistake.
+var numericLimitRules = map[string]bool{"min": true, "max": true, "len": true, "lt": true, "gt": true, "lte": true, "gte": true}
+
 // compileCookieField reports whether a cookie field is compiled, and panics on
 // one Gofi can't read or write: a cookie is a primitive type or http.Cookie.
 func compileCookieField(f reflect.StructField) bool {
@@ -396,8 +441,58 @@ func mustUseTextSpec(r *RuleDef, in string, f reflect.StructField) {
 	}
 }
 
-// numericOneOfOption is the panic for a oneof option that isn't a number.
-func numericOneOfOption(option, field string) string {
+// oneOfNumber reads a oneof option of a numeric field in the field's own
+// type, panicking when the field can't hold it. Floats are documented as
+// written, so a float32's 0.1 stays 0.1.
+func oneOfNumber(option, field string, kind reflect.Kind) any {
+	var v any
+	var err error
+	switch bits := kindBits(kind); kind {
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		v, err = strconv.ParseInt(option, 10, bits)
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		v, err = strconv.ParseUint(option, 10, bits)
+	default:
+		if _, err = parseFiniteFloat(option, bits); err == nil {
+			v, err = strconv.ParseFloat(option, 64)
+		}
+	}
+	if err != nil {
+		panic(numericOneOfOption(option, field, kind))
+	}
+	return v
+}
+
+// parseFiniteFloat parses text as strconv.ParseFloat does, but also rejects
+// NaN and ±Inf, which ParseFloat reads: no JSON document can carry them, and
+// as a rule's limit or option no value compares with NaN.
+func parseFiniteFloat(text string, bits int) (float64, error) {
+	v, err := strconv.ParseFloat(text, bits)
+	if err == nil && (math.IsNaN(v) || math.IsInf(v, 0)) {
+		err = fmt.Errorf("%q is not a finite number", text)
+	}
+	return v, err
+}
+
+// kindBits is the size in bits of a numeric kind; int and uint count as 64.
+func kindBits(kind reflect.Kind) int {
+	switch kind {
+	case reflect.Int8, reflect.Uint8:
+		return 8
+	case reflect.Int16, reflect.Uint16:
+		return 16
+	case reflect.Int32, reflect.Uint32, reflect.Float32:
+		return 32
+	}
+	return 64
+}
+
+// numericOneOfOption is the panic for a oneof option a numeric field can't
+// hold: one that isn't a number, or is out of the field type's range.
+func numericOneOfOption(option, field string, kind reflect.Kind) string {
+	if _, err := parseFiniteFloat(option, 64); err == nil {
+		return fmt.Sprintf("gofi: invalid oneof option %q on field %s; it must be a number of type %s", option, field, kind)
+	}
 	return fmt.Sprintf("gofi: invalid oneof option %q on field %s; it must be a number", option, field)
 }
 
@@ -409,7 +504,7 @@ func specExample(specType, text string) any {
 			return v
 		}
 	case "number":
-		if v, err := strconv.ParseFloat(text, 64); err == nil {
+		if v, err := parseFiniteFloat(text, 64); err == nil {
 			return v
 		}
 	case "boolean":
@@ -524,36 +619,17 @@ func (s *serveMux) getTypeInfoRecursive(typ reflect.Type, value any, name string
 		format = ruleDefs.findRules([]string{"date", "date-time", "password", "byte", "binary", "email", "uuid", "uri", "hostname", "ipv4", "ipv6"}, "")
 		typeStr = "string"
 
-	case reflect.Int8, reflect.Int16, reflect.Int32, reflect.Uint8, reflect.Uint16, reflect.Uint32:
-		enum = optsMapper(optStr, func(s string) any {
-			v, err := strconv.Atoi(s)
-			if err != nil {
-				panic(numericOneOfOption(s, name))
-			}
-			return int32(v)
-		})
+	case reflect.Int8, reflect.Int16, reflect.Int32, reflect.Uint8, reflect.Uint16, reflect.Uint32,
+		reflect.Int, reflect.Int64, reflect.Uint, reflect.Uint64:
+		enum = optsMapper(optStr, func(s string) any { return oneOfNumber(s, name, kind) })
 		format = "int32"
-		typeStr = "integer"
-
-	case reflect.Int, reflect.Int64, reflect.Uint, reflect.Uint64:
-		enum = optsMapper(optStr, func(s string) any {
-			v, err := strconv.Atoi(s)
-			if err != nil {
-				panic(numericOneOfOption(s, name))
-			}
-			return int64(v)
-		})
-		format = "int64"
+		if bits := kindBits(kind); bits == 64 {
+			format = "int64"
+		}
 		typeStr = "integer"
 
 	case reflect.Float32, reflect.Float64:
-		enum = optsMapper(optStr, func(s string) any {
-			v, err := strconv.ParseFloat(s, 32)
-			if err != nil {
-				panic(numericOneOfOption(s, name))
-			}
-			return float64(v)
-		})
+		enum = optsMapper(optStr, func(s string) any { return oneOfNumber(s, name, kind) })
 		format = "float"
 		if kind == reflect.Float64 {
 			format = "double"
@@ -887,6 +963,9 @@ func getPrimitiveValFromParent(parent reflect.Value, f reflect.StructField) any 
 
 	switch true {
 	case utils.IsPrimitiveKind(kind):
+		if kind == reflect.String && tagVal == "" {
+			return nil // no default tag, so no default
+		}
 		val, err := utils.PrimitiveFromStr(kind, tagVal)
 		if err != nil {
 			if tagVal != "" && f.Tag.Get("spec") == "" {
@@ -973,9 +1052,12 @@ func parseTagValue(tag string, typ reflect.Type) string {
 	return tag
 }
 
+// checkTagReference calls typ's method methodName for a tag's value. Only a
+// method that takes no arguments is called; with any other, or none, the tag
+// is read as written.
 func checkTagReference(methodName string, typ reflect.Type) (string, bool) {
 	method := reflect.New(typ).Elem().MethodByName(methodName)
-	if method.IsValid() && !method.IsNil() {
+	if method.IsValid() && !method.IsNil() && method.Type().NumIn() == 0 {
 		if results := method.Call(nil); len(results) > 0 {
 			if v, ok := (results[0].Interface()).(string); ok {
 				return v, true

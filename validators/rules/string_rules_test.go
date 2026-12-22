@@ -3,6 +3,8 @@ package rules
 import (
 	"reflect"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
 )
 
 func TestStringRules(t *testing.T) {
@@ -78,5 +80,34 @@ func TestStringRules(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// containsrune and excludesrune take their rune from a validate tag as a
+// one-character string.
+func TestRuneRulesFromTagStrings(t *testing.T) {
+	str := ValidatorContext{Type: reflect.TypeOf(""), Kind: reflect.String}
+
+	c := str
+	c.Options = []any{"a"}
+	assert.NoError(t, ContainsRune(c)("cat"))
+	assert.Error(t, ContainsRune(c)("dog"))
+	assert.NoError(t, ExcludesRune(c)("dog"))
+	assert.Error(t, ExcludesRune(c)("cat"))
+
+	c.Options = []any{"é"}
+	assert.NoError(t, ContainsRune(c)("café"))
+	assert.Error(t, ExcludesRune(c)("café"))
+
+	// Runes given in code keep working.
+	c.Options = []any{'z'}
+	assert.NoError(t, ContainsRune(c)("zip"))
+	assert.Error(t, ExcludesRune(c)("zip"))
+
+	// More or less than one rune is not a rune option: every value fails.
+	for _, opt := range []any{"ab", "", "\xff"} {
+		c.Options = []any{opt}
+		assert.Error(t, ContainsRune(c)("ab"), "%q", opt)
+		assert.Error(t, ExcludesRune(c)("xyz"), "%q", opt)
 	}
 }

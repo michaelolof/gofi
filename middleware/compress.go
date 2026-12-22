@@ -23,7 +23,9 @@ var CompressConfigDefault = CompressConfig{
 
 // Compress creates a new middleware handler that compresses buffered response
 // bodies. Streamed bodies (SetBodyStreamWriter, SendStream) are sent
-// uncompressed.
+// uncompressed. When the chain returns an error, the response is left alone
+// for the router's error handler, which replaces it, so error responses are
+// sent uncompressed.
 func Compress(config ...CompressConfig) gofi.MiddlewareFunc {
 	// Set default config
 	cfg := CompressConfigDefault
@@ -38,8 +40,12 @@ func Compress(config ...CompressConfig) gofi.MiddlewareFunc {
 	compressHandler := fasthttp.CompressHandlerBrotliLevel(func(ctx *fasthttp.RequestCtx) {}, cfg.Level, cfg.Level)
 
 	return func(c gofi.Context) error {
-		// First pass the request down the chain
-		err := c.Next()
+		// First pass the request down the chain. An error is rendered later by
+		// the router's error handler, which replaces the body but not a
+		// Content-Encoding set here, so leave the response untouched.
+		if err := c.Next(); err != nil {
+			return err
+		}
 
 		// Then apply compression to the response body
 		// We extract the underlying fasthttp RequestCtx from the Gofi Request adapter
@@ -48,7 +54,7 @@ func Compress(config ...CompressConfig) gofi.MiddlewareFunc {
 		// A streamed body is produced after the handler returns, so it is
 		// sent uncompressed, as Cache and ETag leave streams alone.
 		if fctx.Response.IsBodyStream() {
-			return err
+			return nil
 		}
 
 		// The fascinating thing about fasthttp.CompressHandler is that it acts as a request middleware.
@@ -59,6 +65,6 @@ func Compress(config ...CompressConfig) gofi.MiddlewareFunc {
 		// Also remove Content-Length as compression changes it and fasthttp will recalculate it
 		fctx.Response.Header.Del("Content-Length")
 
-		return err
+		return nil
 	}
 }

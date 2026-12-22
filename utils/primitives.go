@@ -3,6 +3,7 @@ package utils
 import (
 	"errors"
 	"fmt"
+	"math"
 	"reflect"
 	"strconv"
 )
@@ -11,15 +12,15 @@ type nonPrimitiveType struct{}
 
 var nonPrimitive = &nonPrimitiveType{}
 
+// PrimitiveFromStr parses val as a value of kind. The empty string is a string
+// value like any other; for the other kinds it is a parse error. A float must
+// be finite: strconv reads NaN and ±Inf, but JSON has no form for them, and a
+// JSON body refuses them too.
 func PrimitiveFromStr(kind reflect.Kind, val string) (any, error) {
 
 	switch kind {
 	case reflect.String:
-		if val == "" {
-			return nil, nil
-		} else {
-			return val, nil
-		}
+		return val, nil
 	case reflect.Bool:
 		return strconv.ParseBool(val)
 	case reflect.Int:
@@ -43,17 +44,17 @@ func PrimitiveFromStr(kind reflect.Kind, val string) (any, error) {
 	case reflect.Uint64:
 		return toUintX(val, 64)
 	case reflect.Float32:
-		v, err := strconv.ParseFloat(val, 32)
+		v, err := parseFiniteFloat(val, 32)
 		if err != nil {
 			return nil, err
 		}
 		return float32(v), nil
 	case reflect.Float64:
-		v, err := strconv.ParseFloat(val, 64)
+		v, err := parseFiniteFloat(val, 64)
 		if err != nil {
 			return nil, err
 		}
-		return float64(v), err
+		return v, nil
 	default:
 		return nonPrimitive, nil
 	}
@@ -90,6 +91,19 @@ func IsPrimitiveKind(kind reflect.Kind) bool {
 
 func NotPrimitiveKind(kind reflect.Kind) bool {
 	return !IsPrimitiveKind(kind)
+}
+
+// parseFiniteFloat parses val as strconv.ParseFloat does, and rejects NaN
+// and ±Inf.
+func parseFiniteFloat(val string, bitSize int) (float64, error) {
+	v, err := strconv.ParseFloat(val, bitSize)
+	if err != nil {
+		return 0, err
+	}
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0, fmt.Errorf("%q is not a finite number", val)
+	}
+	return v, nil
 }
 
 func toIntX(val string, bitSize int) (any, error) {

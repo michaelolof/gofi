@@ -70,17 +70,38 @@ func (w *responseWriter) Header() http.Header {
 	if !w.headerInit {
 		w.header = make(http.Header)
 		w.initial = make(http.Header)
-		for key, value := range w.ctx.Response.Header.All() {
-			name := http.CanonicalHeaderKey(string(key))
-			if transportManagedHeaders[name] {
-				continue
-			}
-			w.header.Add(name, string(value))
-			w.initial.Add(name, string(value))
-		}
+		w.snapshot()
 		w.headerInit = true
 	}
 	return w.header
+}
+
+// snapshot fills the empty view with the native response headers.
+func (w *responseWriter) snapshot() {
+	for key, value := range w.ctx.Response.Header.All() {
+		name := http.CanonicalHeaderKey(string(key))
+		if transportManagedHeaders[name] {
+			continue
+		}
+		w.header.Add(name, string(value))
+		w.initial.Add(name, string(value))
+	}
+}
+
+// commit writes the view's pending edits into the response, as the first
+// Write does, but keeps the view open: it then shows the response's headers
+// again, and edits made afterwards are written back when the request
+// finishes. Gofi's own sends commit before they set headers, so each write
+// replaces the ones made before it, as in net/http.
+func (w *responseWriter) commit() {
+	if !w.headerInit || w.headerSync {
+		return
+	}
+	w.syncHeaders()
+	w.headerSync = false
+	clear(w.header)
+	clear(w.initial)
+	w.snapshot()
 }
 
 func (w *responseWriter) Write(b []byte) (int, error) {
@@ -89,6 +110,12 @@ func (w *responseWriter) Write(b []byte) (int, error) {
 	}
 	return w.ctx.Write(b)
 }
+
+// RejectedHeader reports whether writing the header view dropped a header
+// with an invalid name or value. middleware.Timeout reads it, through an
+// interface assertion, to fail a copied context's response as the router
+// fails its own.
+func (w *responseWriter) RejectedHeader() bool { return w.rejectedHeader }
 
 func (w *responseWriter) WriteHeader(statusCode int) {
 	if !w.headerSync {
@@ -109,7 +136,7 @@ func (w *responseWriter) syncHeaders() {
 		}
 	}
 	for key, vals := range w.header {
-		if !validHeaderField(key) {
+		if !validHeaderName(key) {
 			w.rejectedHeader = true
 			continue
 		}
@@ -121,7 +148,7 @@ func (w *responseWriter) syncHeaders() {
 			native.Del(key)
 		}
 		for _, val := range vals {
-			if !validHeaderField(val) {
+			if !validHeaderValue(val) {
 				w.rejectedHeader = true
 				continue
 			}
@@ -130,10 +157,44 @@ func (w *responseWriter) syncHeaders() {
 	}
 }
 
-// validHeaderField reports whether a header name or value is free of CR, LF
-// and NUL, which would otherwise allow response splitting.
-func validHeaderField(s string) bool {
-	return !strings.ContainsAny(s, "\r\n\x00")
+// headerTokenChars marks the bytes RFC 9110 allows in a header name (tchar).
+var headerTokenChars = func() (t [256]bool) {
+	for c := '0'; c <= '9'; c++ {
+		t[c] = true
+	}
+	for c := 'a'; c <= 'z'; c++ {
+		t[c] = true
+		t[c-'a'+'A'] = true
+	}
+	for _, c := range "!#$%&'*+-.^_`|~" {
+		t[c] = true
+	}
+	return t
+}()
+
+// validHeaderName reports whether s is a header name: a non-empty RFC 9110
+// token. A colon, space or control byte would let a name inject another header.
+func validHeaderName(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if !headerTokenChars[s[i]] {
+			return false
+		}
+	}
+	return true
+}
+
+// validHeaderValue reports whether s can be a header value: it holds no
+// control byte other than tab. CR and LF would otherwise split the response.
+func validHeaderValue(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if c := s[i]; (c < 0x20 && c != '\t') || c == 0x7f {
+			return false
+		}
+	}
+	return true
 }
 
 // Request wraps a fasthttp.RequestCtx to provide *http.Request-like access for backward compatibility.
@@ -319,16 +380,15 @@ func (r *Request) ParseForm() error {
 	r.PostForm = make(url.Values)
 	r.Form = make(url.Values)
 
-	// Parse Query args into Form
-	for key, value := range r.ctx.QueryArgs().All() {
-		ks, vs := utils.BytesToString(key), utils.BytesToString(value)
-		r.Form.Add(ks, vs)
-	}
-
-	// Parse POST args into PostForm and Form
+	// Body values come first in Form, so they take precedence over the
+	// query, as in net/http.
 	for key, value := range r.ctx.PostArgs().All() {
 		ks, vs := utils.BytesToString(key), utils.BytesToString(value)
 		r.PostForm.Add(ks, vs)
+		r.Form.Add(ks, vs)
+	}
+	for key, value := range r.ctx.QueryArgs().All() {
+		ks, vs := utils.BytesToString(key), utils.BytesToString(value)
 		r.Form.Add(ks, vs)
 	}
 	return nil
@@ -380,10 +440,9 @@ func (r *Request) ParseMultipartForm(maxMemory int64) error {
 	}
 	r.MultipartForm = form
 	for key, values := range form.Value {
-		for _, value := range values {
-			r.PostForm.Add(key, value)
-			r.Form.Add(key, value)
-		}
+		r.PostForm[key] = append(r.PostForm[key], values...)
+		// Body values take precedence over the query in Form.
+		r.Form[key] = append(slices.Clone(values), r.Form[key]...)
 	}
 	return nil
 }
@@ -447,12 +506,12 @@ func syncRequestHeaders(c Context, h http.Header, host string) {
 	for name, values := range h {
 		req.Header.Del(name)
 		for _, v := range values {
-			if validHeaderField(name) && validHeaderField(v) {
+			if validHeaderName(name) && validHeaderValue(v) {
 				req.Header.Add(name, v)
 			}
 		}
 	}
-	if host != "" && validHeaderField(host) {
+	if host != "" && validHeaderValue(host) {
 		req.Header.SetHost(host)
 	}
 }

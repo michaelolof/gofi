@@ -103,6 +103,12 @@ func putJSONBuffer(buf *bytes.Buffer) {
 }
 
 func (j *JSONBodyParser) Match(contentType string) bool {
+	return jsonMediaType(contentType)
+}
+
+// jsonMediaType reports whether contentType is JSON: application/json, or a
+// +json media type.
+func jsonMediaType(contentType string) bool {
 	mediaType, _, err := mime.ParseMediaType(contentType)
 	if err != nil {
 		return false
@@ -111,15 +117,20 @@ func (j *JSONBodyParser) Match(contentType string) bool {
 	return mediaType == "application/json" || strings.HasSuffix(mediaType, "+json")
 }
 
+// errBodyRequired is the error for an empty body that a property of the
+// schema needs.
+func errBodyRequired() error {
+	return newErrReport(RequestErr, schemaBody, "", "required", errors.New("request body is required"))
+}
+
 func (j *JSONBodyParser) ValidateAndDecodeRequest(body io.ReadCloser, opts RequestOptions) error {
 	bsMax := j.MaxRequestSize
 	if bsMax == 0 {
-		bsMax = 1048576 // defaultReqSize
+		bsMax = requestBodyLimit(opts.Context, 1<<20)
 	}
 
-	buf := jsonBodyPool.Get().(*bytes.Buffer)
-	buf.Reset()
-	defer jsonBodyPool.Put(buf)
+	buf := getJSONBuffer()
+	defer putJSONBuffer(buf)
 
 	// Reject, rather than truncate, bodies over the limit.
 	err := LimitBody(buf, body, bsMax)
@@ -130,10 +141,14 @@ func (j *JSONBodyParser) ValidateAndDecodeRequest(body io.ReadCloser, opts Reque
 		return err
 	} else if err != nil {
 		return newErrReport(RequestErr, schemaBody, "", "reader", err)
-	} else if len(bs) == 0 && opts.SchemaRules != nil && (opts.SchemaRules.required || opts.SchemaRules.present) {
-		return newErrReport(RequestErr, schemaBody, "", "required", errors.New("request body is required"))
+	} else if len(bs) == 0 && opts.SchemaRules != nil && opts.SchemaRules.bodyRequired(true) {
+		return errBodyRequired()
 	} else if len(bs) == 0 {
-		return nil
+		if opts.SchemaRules == nil || !opts.SchemaRules.fillsEmptyBody {
+			return nil
+		}
+		// An empty body is decoded as {}, which fills defaults.
+		bs = []byte("{}")
 	}
 
 	// Use empty rules if nil (shouldn't happen if properly initialized)
@@ -260,7 +275,7 @@ func (j *JSONBodyParser) encodeResponse(buf *bytes.Buffer, opts ResponseOptions)
 	}
 
 	e := jsonEncoder{buf: buf}
-	if err := e.encode(opts.Body, opts.SchemaRules); err != nil {
+	if err := e.encode(opts.Body, opts.SchemaRules, false); err != nil {
 		return newErrReport(ResponseErr, schemaBody, "", "encoder", err)
 	}
 	return nil
@@ -569,6 +584,11 @@ func (j *JSONBodyParser) walkStruct(node *fastjson.Value, schemaField schemaFiel
 
 		var mapErr error
 		obj.Visit(func(key []byte, v *fastjson.Value) {
+			// Visit has no early exit: once an entry fails, skip the rest
+			// so the first failure is the one reported.
+			if mapErr != nil {
+				return
+			}
 			var cstrct reflect.Value
 			if opts.ShouldBind && opts.HasBody {
 				cstrct = reflect.New(opts.Body.Type().Elem()).Elem()

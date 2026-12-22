@@ -322,8 +322,10 @@ func (m metaMap) Filter(fn func(path, method string) bool) map[string]map[string
 	for p, v := range m {
 		for mt, vp := range v {
 			if fn(p, mt) {
-				temp := map[string]any{mt: vp}
-				r[p] = temp
+				if r[p] == nil {
+					r[p] = map[string]any{}
+				}
+				r[p][mt] = vp
 			}
 		}
 	}
